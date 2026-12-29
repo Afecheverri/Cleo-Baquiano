@@ -1,0 +1,80 @@
+name: Compilar REau GRR450
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ["cambios.patch", ".github/workflows/compilar.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      REAU_COMMIT: 07ddd0a6cd479ca576e060392c1b4780ee838389
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          path: receta
+          persist-credentials: false
+
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Descargar REau en la version exacta y aplicar los cambios
+        run: |
+          echo "0ca3ca1ace8c41f7b27c09813d6f65b146875d5000a6570b94121b9be8122d82  receta/cambios.patch" | sha256sum -c -
+          git clone https://github.com/Murkiriel/reau.git reau
+          cd reau
+          git checkout --detach "$REAU_COMMIT"
+          git apply --check ../receta/cambios.patch
+          git apply ../receta/cambios.patch
+          bash scripts/dev/gradle_rede_ci.sh
+
+      - name: Preparar la firma
+        env:
+          FIRMA_B64: ${{ secrets.FIRMA_B64 }}
+        run: |
+          mkdir -p "$HOME/.android"
+          rm -f "$HOME/.android/debug.keystore"
+          if [ -n "$FIRMA_B64" ]; then
+            printf '%s' "$FIRMA_B64" | base64 -d > "$HOME/.android/debug.keystore"
+          else
+            keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storetype PKCS12 -storepass android -keypass android \
+              -alias androiddebugkey -dname "CN=REau GRR450" -keyalg RSA -keysize 2048 -validity 10000
+            echo "::notice::Firma nueva: para actualizar la app sin desinstalarla, guarda la clave como secreto FIRMA_B64 (ver LEEME)."
+          fi
+          base64 -w0 "$HOME/.android/debug.keystore" > FIRMA_B64.txt
+
+      - name: Pruebas de los mensajes y de las tarjetas
+        working-directory: reau
+        run: |
+          python3 -B scripts/dev/gradle_retry.py ./gradlew --console=plain --max-workers=2 :app:testDebugUnitTest \
+            --tests 'com.reau.app.dash.MessageCardsTest' --tests 'com.reau.app.video.MessageCardLayoutTest' \
+            --tests 'com.reau.app.video.CallCardLayoutTest' --tests 'com.reau.app.dash.CallCardsTest' \
+            --tests 'com.reau.app.settings.SettingsInUseTest'
+
+      - name: Compilar el APK
+        working-directory: reau
+        run: |
+          python3 -B scripts/dev/gradle_retry.py ./gradlew --console=plain --max-workers=2 :app:assembleRelease -PreauDebugSigned=true
+          cp app/build/outputs/apk/release/*.apk ../REau-GRR450.apk
+          sha256sum ../REau-GRR450.apk
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: REau-GRR450
+          path: REau-GRR450.apk
+          if-no-files-found: error
+
+      # Solo en un repositorio privado: quien tenga esta clave puede firmar una actualizacion de tu app.
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: ${{ github.event.repository.private }}
+        with:
+          name: clave-de-firma
+          path: FIRMA_B64.txt
+          retention-days: 7
