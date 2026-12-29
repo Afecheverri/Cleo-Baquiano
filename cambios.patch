@@ -1252,7 +1252,7 @@ index 2755d65..16918aa 100644
 +                        MapGroup(settings, change)
 +                        LanguageGroup(actions.onLanguage)
 +                    }
-+                    for (section in if (simple) emptyList() else SettingsSection.of(pod)) {
++                    if (!simple) for (section in SettingsSection.of(pod)) {
                          key(section) {
                              when (section) {
                                  SettingsSection.NOW_STRIP -> NowStrip(pod)
