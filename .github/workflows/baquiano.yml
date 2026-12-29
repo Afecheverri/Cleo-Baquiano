@@ -34,7 +34,7 @@ jobs:
           cd reau
           git checkout --detach "$REAU_COMMIT"
           git apply --check ../receta/baquiano.patch
-          git apply ../receta/baquiano.patch
+          git apply ../receta/baquiano.patch ../receta/baquiano-2.patch
           bash scripts/dev/gradle_rede_ci.sh
 
       # La misma clave de firma que ya guarda este repositorio.
