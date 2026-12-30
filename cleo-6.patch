@@ -1,0 +1,1815 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 8f111633..3e7f9a6f 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -23,7 +23,7 @@ plugins {
+ // installed blocked every release signed with the same key. Debug builds of one version share the code (Android reinstalls over an equal
+ // versionCode; the time stamp of the build stays in the versionName).
+ val appVersionName = "0.5.0"
+-val releaseVersionCode = 1_050_000
++val releaseVersionCode = 1_060_000
+ val buildTimestamp: String = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yy.MM.dd-HH.mm"))
+ val debugVersionCode = releaseVersionCode + 99
+ // The commit the APK was built from, for the ride log header; "?" outside a git checkout (so a check of the published APK needs a clone with
+@@ -84,7 +84,7 @@ android {
+         minSdk = 29
+         targetSdk = 36
+         versionCode = releaseVersionCode
+-        versionName = "1.5"
++        versionName = "1.6"
+         buildConfigField("String", "GIT_COMMIT", "\"$buildGitCommit\"")
+         buildConfigField("long", "GIT_COMMIT_TIME_MS", "${buildGitCommitTimeMs}L")
+ 
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index f4365d9e..192eaa33 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -43,6 +43,8 @@
+     <!-- The joystick answers and ends calls, behind a switch (on by default; asked on the permissions page, or when switched on again). -->
+     <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
++    <!-- Calling one of the few people the rider picked for the motorcycle (QuickCalls); asked for only when the first one is picked. -->
++    <uses-permission android:name="android.permission.CALL_PHONE" />
+     <!-- Gemini by the joystick, behind a switch (on by default; asked on the permissions page, or when switched on again). The voice goes
+          to Android Auto from the Bluetooth headset (choosing it needs MODIFY_AUDIO_SETTINGS) or the phone; the
+          projection's service then also has the microphone type, or Android hands it silence in the background. -->
+diff --git a/app/src/main/java/com/reau/app/dash/AppGridKeys.kt b/app/src/main/java/com/reau/app/dash/AppGridKeys.kt
+index 1920b360..6b4db6d7 100644
+--- a/app/src/main/java/com/reau/app/dash/AppGridKeys.kt
++++ b/app/src/main/java/com/reau/app/dash/AppGridKeys.kt
+@@ -15,18 +15,31 @@ import com.reau.app.aa.ServiceDiscoveryResponse
+  */
+ class AppGridKeys {
+     private var gridUntilMs = Long.MIN_VALUE
++    private var phoneUntilMs = Long.MIN_VALUE
+     private var lastControl: Control? = null
+     private var lastMs = Long.MIN_VALUE / 2
+ 
+     @Synchronized
+     fun gridOpened(nowMs: Long) {
+         gridUntilMs = nowMs + GRID_MS
++        phoneUntilMs = Long.MIN_VALUE
+     }
+ 
+-    /** Something else was opened (the map, the music, the phone). */
++    /**
++     * Android Auto's own phone was opened from the menu: until something else is, or nothing is pressed for [PHONE_MS], the sides go from one name to the next and the centre calls, in both
++     * modes of the dash and whatever the picture is taken for. On the motorcycle (30/12/2026) nobody could be chosen there.
++     */
++    @Synchronized
++    fun phoneOpened(nowMs: Long) {
++        gridUntilMs = Long.MIN_VALUE
++        phoneUntilMs = nowMs + PHONE_MS
++    }
++
++    /** Something else was opened (the map, the music). */
+     @Synchronized
+     fun gridLeft() {
+         gridUntilMs = Long.MIN_VALUE
++        phoneUntilMs = Long.MIN_VALUE
+     }
+ 
+     /** Whether the app grid is taken to be on the glass. */
+@@ -37,9 +50,10 @@ class AppGridKeys {
+     @Synchronized
+     fun press(mode: Mode, control: Control, screen: AaScreen, nowMs: Long): List<AaCommand>? {
+         val grid = onGrid(screen, nowMs)
++        val phone = nowMs < phoneUntilMs
+         // In the media mode only the grid is this one's, and its down is the menu's: in an app the sides are the song's, by the rider's page.
+-        if (mode == Mode.MEDIA && (!grid || control == Control.DOWN)) return null
+-        if (!grid && screen != AaScreen.APPS) return null
++        if (mode == Mode.MEDIA && (!grid && !phone || control == Control.DOWN)) return null
++        if (!grid && !phone && screen != AaScreen.APPS) return null
+         val sinceLast = nowMs - lastMs
+         return when (control) {
+             Control.LEFT, Control.RIGHT -> {
+@@ -52,7 +66,8 @@ class AppGridKeys {
+                 if (control == Control.DOWN && !grid) return null
+                 if ((lastControl == Control.LEFT || lastControl == Control.RIGHT) && sinceLast < AppPicker.AFTER_SIDE_MS) return emptyList()
+                 keep(control, nowMs, grid = false)
+-                gridLeft()
++                // In the phone a press may only open a list of it: the names go on being the sides'.
++                if (phone) phoneOpened(nowMs) else gridLeft()
+                 listOf(AaCommand.Key(ServiceDiscoveryResponse.KEY_ENTER))
+             }
+             Control.UP -> null
+@@ -63,9 +78,11 @@ class AppGridKeys {
+         lastControl = control
+         lastMs = nowMs
+         if (grid) gridOpened(nowMs)
++        if (nowMs < phoneUntilMs) phoneUntilMs = nowMs + PHONE_MS
+     }
+ 
+     companion object {
+         const val GRID_MS = 20_000L
++        const val PHONE_MS = 60_000L
+     }
+ }
+diff --git a/app/src/main/java/com/reau/app/dash/AppPicker.kt b/app/src/main/java/com/reau/app/dash/AppPicker.kt
+index 1894b371..002ebd74 100644
+--- a/app/src/main/java/com/reau/app/dash/AppPicker.kt
++++ b/app/src/main/java/com/reau/app/dash/AppPicker.kt
+@@ -35,7 +35,11 @@ enum class PickerEntry(val keycode: Int) {
+ }
+ 
+ /** The picker's card: what can be opened with its names, the one marked and the joystick's line. */
+-data class PickerCard(val entries: List<PickerEntry>, val names: List<String>, val marked: Int, val hint: String)
++data class PickerCard(
++    val entries: List<PickerEntry>, val names: List<String>, val marked: Int, val hint: String,
++    /** A letter in the place of an entry's icon, for the people of the call list; an empty one keeps the icon. */
++    val letters: List<String> = emptyList(),
++)
+ 
+ /**
+  * The app picker on the dash's video: the button of the app menu opens it, the sides move the mark, the centre or down opens what is marked and up or back closes it. It only sends
+diff --git a/app/src/main/java/com/reau/app/dash/PeoplePicker.kt b/app/src/main/java/com/reau/app/dash/PeoplePicker.kt
+new file mode 100644
+index 00000000..c7bb8b7d
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/dash/PeoplePicker.kt
+@@ -0,0 +1,110 @@
++package com.reau.app.dash
++
++import com.reau.app.aa.JoystickBindings.Control
++
++/** Someone the rider calls from the motorcycle, chosen on the phone. */
++data class Person(val name: String, val number: String) {
++    /** The letter of the disk on the arc. */
++    val initial: String get() = name.firstOrNull { it.isLetterOrDigit() }?.uppercase().orEmpty()
++
++    fun keep(): String = name.replace(CUT, " ").replace('\n', ' ').trim() + CUT + number.filterNot { it.isWhitespace() }
++
++    companion object {
++        private const val CUT = "\t"
++
++        /** As many as the arc shows without going round it twice. */
++        const val MOST = 8
++
++        fun read(line: String): Person? = line.split(CUT).takeIf { it.size == 2 && it[1].isNotBlank() }?.let { Person(it[0].ifBlank { it[1] }, it[1]) }
++
++        /** [all] with [one] at the end; the same number twice is the last name given to it, and past [MOST] nobody comes in. */
++        fun add(all: List<Person>, one: Person): List<Person> = (all.filterNot { digits(it) == digits(one) } + one).take(MOST)
++
++        private fun digits(p: Person) = p.number.filter { it.isDigit() }.takeLast(LAST)
++
++        /** The end of a number is the same with and without the country before it. */
++        private const val LAST = 9
++    }
++}
++
++/**
++ * Who to call, on the same arc as the app menu: the sides go from one to the next, the centre or down calls and up or back leaves. The last place of the arc opens Android Auto's own
++ * phone. Nothing is called by a code that comes right after the menu opened or behind a side: on this joystick one touch may bring two ([AppPicker]). Pure.
++ */
++class PeoplePicker {
++    sealed interface Step {
++        data class Show(val marked: Int) : Step
++        data class Pick(val index: Int) : Step
++        data object Close : Step
++        data object Ignore : Step
++        data object Wait : Step
++    }
++
++    private var count = 0
++    private var marked = 0
++    private var openedMs = 0L
++    private var untilMs = 0L
++    private var lastSide: Control? = null
++    private var lastSideMs = Long.MIN_VALUE / 2
++    private var centreMs: Long? = null
++
++    /** The arc with [count] places opens at the first. */
++    @Synchronized
++    fun open(count: Int, nowMs: Long): Step {
++        this.count = count
++        marked = 0
++        openedMs = nowMs
++        untilMs = nowMs + SHOW_MS
++        lastSideMs = Long.MIN_VALUE / 2
++        centreMs = null
++        return Step.Show(marked)
++    }
++
++    /** One press, or null when the arc is not up. [control] null is the dash's back. */
++    @Synchronized
++    fun press(control: Control?, nowMs: Long): Step? {
++        if (count == 0) return null
++        if (nowMs >= untilMs) {
++            close()
++            return null
++        }
++        val sinceSide = nowMs - lastSideMs
++        return when (control) {
++            Control.LEFT, Control.RIGHT -> {
++                val bounce = control == lastSide && sinceSide < AppPicker.BOUNCE_MS
++                lastSide = control
++                lastSideMs = nowMs
++                centreMs = null
++                if (bounce) return Step.Ignore
++                marked = Math.floorMod(marked + if (control == Control.RIGHT) 1 else -1, count)
++                untilMs = nowMs + SHOW_MS
++                Step.Show(marked)
++            }
++            Control.CENTER, Control.DOWN -> if (nowMs - openedMs < JUST_OPENED_MS || sinceSide < AppPicker.AFTER_SIDE_MS) Step.Ignore else {
++                centreMs = nowMs
++                Step.Wait
++            }
++            else -> if (nowMs - openedMs < JUST_OPENED_MS || sinceSide < AppPicker.CLOSE_AFTER_SIDE_MS) Step.Ignore else Step.Close.also { close() }
++        }
++    }
++
++    /** Who the centre left waiting chose, when its time has come and no side came meanwhile. */
++    @Synchronized
++    fun due(nowMs: Long): Step.Pick? {
++        val asked = centreMs ?: return null
++        if (count == 0 || nowMs - asked < AppPicker.CENTRE_WAIT_MS) return null
++        return Step.Pick(marked).also { close() }
++    }
++
++    @Synchronized
++    fun close() {
++        count = 0
++        centreMs = null
++    }
++
++    companion object {
++        /** Longer than the menu: a call is thought over. */
++        const val SHOW_MS = 12_000L
++        const val JUST_OPENED_MS = 500L
++    }
++}
+diff --git a/app/src/main/java/com/reau/app/maps/MobileLine.kt b/app/src/main/java/com/reau/app/maps/MobileLine.kt
+new file mode 100644
+index 00000000..73f9802b
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/maps/MobileLine.kt
+@@ -0,0 +1,71 @@
++package com.reau.app.maps
++
++import android.net.ConnectivityManager
++import android.net.Network
++import android.net.NetworkCapabilities
++import android.net.NetworkRequest
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++
++/**
++ * The phone's mobile data, asked of Android on purpose. On the motorcycle (30/12/2026) the map stayed empty and the search found nothing: with the phone on the dash's Wi-Fi, which has no
++ * internet, Android may let the mobile data go to sleep, and it only comes back for the app that asks for it. Kept for a while after the last use, then let go.
++ */
++internal object MobileLine {
++    private const val WAIT_MS = 8_000L
++    private const val AGAIN_MS = 15_000L
++    private const val KEEP_MS = 180_000L
++
++    @Volatile private var network: Network? = null
++    private var asked: ConnectivityManager.NetworkCallback? = null
++    private var refusedAtMs = Long.MIN_VALUE / 2
++    private val clock by lazy { Handler(Looper.getMainLooper()) }
++    private var letGo: Runnable? = null
++
++    /** The mobile network, waiting some seconds for it; null when the phone has none (no data, no signal). Never on the main thread. */
++    @Synchronized
++    fun get(manager: ConnectivityManager): Network? {
++        val now = SystemClock.elapsedRealtime()
++        if (network == null) {
++            if (now - refusedAtMs < AGAIN_MS) return null
++            release(manager)
++            val came = CountDownLatch(1)
++            val callback = object : ConnectivityManager.NetworkCallback() {
++                override fun onAvailable(line: Network) {
++                    network = line
++                    came.countDown()
++                }
++
++                override fun onLost(line: Network) {
++                    if (network == line) network = null
++                }
++            }
++            val wanted = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
++            if (runCatching { manager.requestNetwork(wanted, callback) }.isFailure) return null
++            asked = callback
++            came.await(WAIT_MS, TimeUnit.MILLISECONDS)
++            if (network == null) {
++                refusedAtMs = SystemClock.elapsedRealtime()
++                release(manager)
++                return null
++            }
++        }
++        keep(manager)
++        return network
++    }
++
++    private fun keep(manager: ConnectivityManager) {
++        letGo?.let(clock::removeCallbacks)
++        // On a thread of its own: whoever is waiting for the network holds the lock, and the main thread must not wait for it.
++        letGo = Runnable { Thread { synchronized(MobileLine) { release(manager) } }.start() }.also { clock.postDelayed(it, KEEP_MS) }
++    }
++
++    private fun release(manager: ConnectivityManager) {
++        asked?.let { runCatching { manager.unregisterNetworkCallback(it) } }
++        asked = null
++        network = null
++    }
++}
+diff --git a/app/src/main/java/com/reau/app/maps/Online.kt b/app/src/main/java/com/reau/app/maps/Online.kt
+index 3e36f734..cd08640a 100644
+--- a/app/src/main/java/com/reau/app/maps/Online.kt
++++ b/app/src/main/java/com/reau/app/maps/Online.kt
+@@ -13,6 +13,9 @@ import java.net.URL
+ internal class Online(context: Context) {
+     private val app = context.applicationContext
+ 
++    /** No network of the phone reaches the internet. */
++    class NoNetwork : IOException("no network")
++
+     /** What the server said when it is no answer; [code] is the web's own number. */
+     class Refused(val code: Int) : IOException("the server said $code") {
+         /** The server is there and has no answer to that; any other number is its own trouble, and may pass. */
+@@ -28,10 +31,11 @@ internal class Online(context: Context) {
+         return good.sortedByDescending { it == active }
+     }
+ 
+-    /** The bytes of [link], from the first network that gives them; throws the last failure, or an [IOException] with no network. */
++    /** The bytes of [link], from the first network that gives them; the mobile data are woken up when no other does. Throws the last failure, or [NoNetwork]. */
+     fun bytes(link: String, most: Int = MOST_BYTES): ByteArray {
+-        var failure: IOException = IOException("no network")
+-        for (network in networks()) {
++        var failure: IOException = NoNetwork()
++        val ready = networks()
++        for (network in ready.asSequence() + mobile(ready)) {
+             try {
+                 return get(network, link, most)
+             } catch (e: Refused) {
+@@ -43,11 +47,17 @@ internal class Online(context: Context) {
+         throw failure
+     }
+ 
++    /** The mobile data, asked for only when it comes to it. */
++    private fun mobile(tried: List<Network>): Sequence<Network> = sequence {
++        val line = app.getSystemService(ConnectivityManager::class.java)?.let(MobileLine::get)
++        if (line != null && line !in tried) yield(line)
++    }
++
+     fun text(link: String): String = String(bytes(link), Charsets.UTF_8)
+ 
+     /** Where [link] leads in the end, for the short links of the map apps; null when it is not known. */
+     fun leadsTo(link: String): String? {
+-        val network = networks().firstOrNull() ?: return null
++        val network = networks().firstOrNull() ?: mobile(emptyList()).firstOrNull() ?: return null
+         var at = link
+         repeat(MOST_HOPS) {
+             val connection = open(network, at)
+@@ -84,7 +94,7 @@ internal class Online(context: Context) {
+ 
+     companion object {
+         /** The servers ask the apps to say who they are. No name of the rider's, no number of the phone's. */
+-        const val AGENT = "Cleo-Baquiano/1.5 (Android; personal use)"
++        const val AGENT = "Cleo-Baquiano/1.6 (Android; personal use)"
+         private const val CONNECT_MS = 10_000
+         private const val READ_MS = 30_000
+         private const val MOST_BYTES = 6_000_000
+diff --git a/app/src/main/java/com/reau/app/maps/OwnMap.kt b/app/src/main/java/com/reau/app/maps/OwnMap.kt
+index e441ce1c..2d43affc 100644
+--- a/app/src/main/java/com/reau/app/maps/OwnMap.kt
++++ b/app/src/main/java/com/reau/app/maps/OwnMap.kt
+@@ -22,6 +22,7 @@ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.async
+ import kotlinx.coroutines.awaitAll
+ import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.StateFlow
+ import kotlinx.coroutines.flow.asStateFlow
+@@ -31,8 +32,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
+ import kotlinx.coroutines.withTimeoutOrNull
+ import java.io.File
+ import java.net.URLEncoder
+-import java.util.Locale
+ import java.util.concurrent.Executor
++import java.util.concurrent.atomic.AtomicInteger
+ import kotlin.coroutines.resume
+ 
+ /**
+@@ -40,10 +41,10 @@ import kotlin.coroutines.resume
+  * (valhalla1.openstreetmap.de; it gets the two ends of the way and nothing else), and the last one stays on the phone, with its piece of the map, for the road with no signal.
+  */
+ object OwnMap {
+-    enum class Work { NONE, LOOKING, NO_POSITION, NO_NETWORK, NO_ROUTE, NO_PLACE }
++    enum class Work { NONE, LOOKING, NO_POSITION, NO_PERMISSION, LOCATION_OFF, NO_NETWORK, NO_ROUTE, NO_PLACE }
+ 
+-    /** [load] is the piece of the map that is coming to the phone, or the last that came. */
+-    data class State(val place: MapPlace? = null, val route: Route? = null, val work: Work = Work.NONE, val load: Loading? = null)
++    /** [route] is the one of [ways] that is followed, and [picked] that the rider chose it over the best one. [load] is the piece of the map that is coming to the phone, or the last that came. */
++    data class State(val place: MapPlace? = null, val route: Route? = null, val work: Work = Work.NONE, val load: Loading? = null, val ways: List<Route> = emptyList(), val picked: Boolean = false)
+ 
+     data class Loading(val done: Int, val all: Int, val over: Boolean, val full: Boolean, val zone: Boolean)
+ 
+@@ -91,8 +92,9 @@ object OwnMap {
+         read = true
+         scope.launch {
+             val place = prefs(context).getString("going", null)?.let(MapPlace::read) ?: return@launch
+-            val route = runCatching { Route.parse(file(context).readText()) }.getOrNull()
+-            now.update { if (it.place == null) State(place, route) else it }
++            val ways = runCatching { Route.all(file(context).readText()) }.getOrDefault(emptyList())
++            val route = ways.getOrNull(prefs(context).getInt("way", 0)) ?: ways.firstOrNull()
++            now.update { if (it.place == null) State(place, route, ways = ways, picked = route != null && route !== ways.first()) else it }
+         }
+     }
+ 
+@@ -111,7 +113,8 @@ object OwnMap {
+     /** Works the way out again from [from], going towards [heading]; the old one stays until the new one comes. Nothing while one is already being asked for. */
+     fun again(context: Context, from: Spot?, heading: Double?) {
+         val place = now.value.place ?: return
+-        if (asking?.isActive == true) return
++        // While it waits for a first position, one that comes from the ride is what it waits for.
++        if (asking?.isActive == true && (from == null || now.value.work == Work.LOOKING)) return
+         now.update { it.copy(work = Work.LOOKING) }
+         ask(context.applicationContext, place, from, heading)
+     }
+@@ -119,58 +122,132 @@ object OwnMap {
+     private fun ask(app: Context, place: MapPlace, from: Spot?, heading: Double?) {
+         asking?.cancel()
+         asking = scope.launch {
+-            val start = from ?: here(app)
+-            if (start == null) {
+-                now.update { it.copy(work = Work.NO_POSITION) }
+-                return@launch
+-            }
+-            val outcome = runCatching { way(app, start, heading, place.spot) }
++            val start = from ?: firstPosition(app) ?: return@launch
++            now.update { if (it.place == place) it.copy(work = Work.LOOKING) else it }
++            val outcome = runCatching { way(app, start, heading, place.spot, choice = from == null || now.value.picked) }
+             outcome.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+-            val route = outcome.getOrNull()
++            val ways = outcome.getOrDefault(emptyList())
++            // Off the way that the rider chose, the new one is the most like it, not the best of all.
++            val before = now.value.takeIf { from != null && it.picked }?.route
++            val route = if (before != null && ways.isNotEmpty()) before.likest(ways) else ways.firstOrNull()
++            if (route != null) prefs(app).edit { putInt("way", ways.indexOf(route)) }
+             val work = when {
+                 route != null -> Work.NONE
+                 outcome.isSuccess || (outcome.exceptionOrNull() as? Online.Refused)?.final == true -> Work.NO_ROUTE
+                 else -> Work.NO_NETWORK
+             }
+-            RideDiagnostics.log("map", if (route != null) "a way of ${(route.metres / 1000).toInt()} km" else "no way: ${work.name.lowercase()}")
+-            now.update { if (it.place != place) it else it.copy(route = route ?: it.route, work = work) }
++            RideDiagnostics.log("map", if (route != null) "${ways.size} ways, the first of ${(route.metres / 1000).toInt()} km" else "no way: ${work.name.lowercase()}")
++            now.update { if (it.place != place) it else it.copy(route = route ?: it.route, work = work, ways = if (route != null) ways else it.ways) }
+             if (route != null) bring(app, Tiles.along(route), zone = false, route)
+         }
+     }
+ 
+-    /** The way from the server, kept on the phone; null when the answer is not a way. */
+-    private fun way(app: Context, from: Spot, heading: Double?, to: Spot): Route? {
++    /** Where the phone is, asked again and again for some minutes and saying meanwhile what is missing; null when it never came. */
++    private suspend fun firstPosition(app: Context): Spot? {
++        repeat(POSITION_TRIES) {
++            here(app)?.let { return it }
++            val why = missing(app) ?: Work.NO_POSITION
++            now.update { s -> s.copy(work = why) }
++            // With no permission or the location off only the rider can change it, and the phone's screen asks again then.
++            if (why != Work.NO_POSITION) return null
++            delay(POSITION_REST_MS)
++        }
++        return null
++    }
++
++    /** What keeps the phone from knowing where it is: null when nothing does and it only takes time. */
++    fun missing(context: Context): Work? = when {
++        context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED -> Work.NO_PERMISSION
++        context.getSystemService(LocationManager::class.java)?.let(LocationManagerCompat::isLocationEnabled) == false -> Work.LOCATION_OFF
++        else -> null
++    }
++
++    /** The phone's screen came back: what waited for the permission, the location or the network is tried again. */
++    fun back(context: Context) {
++        val s = now.value
++        if (s.place != null && s.route == null && s.work in WAITING) go(context, s.place) else nearby(context, null)
++    }
++
++    private val WAITING = setOf(Work.NO_POSITION, Work.NO_PERMISSION, Work.LOCATION_OFF, Work.NO_NETWORK)
++    private const val POSITION_TRIES = 12
++    private const val POSITION_REST_MS = 3_000L
++
++    private var near: Job? = null
++    @Volatile private var nearAt: Spot? = null
++    @Volatile private var nearAskedMs = Long.MIN_VALUE / 2
++
++    /** Keeps the streets around the rider on the phone without being asked: with them the map is there from the first moment, before the dash and with no signal. */
++    fun nearby(context: Context, at: Spot?) {
++        val app = context.applicationContext
++        val clock = SystemClock.elapsedRealtime()
++        if (near?.isActive == true || clock - nearAskedMs < NEAR_EVERY_MS) return
++        nearAskedMs = clock
++        near = scope.launch {
++            val here = at ?: here(app) ?: return@launch
++            if (nearAt?.let { Geo.metres(it, here) < NEAR_AGAIN_M } == true) return@launch
++            val keeper = TileKeeper.of(app)
++            val keys = Tiles.around(here, NEAR_KM)
++            keeper.download(keys) {}
++            if (keys.all(keeper::has)) nearAt = here
++        }
++    }
++
++    private const val NEAR_KM = 2
++    private const val NEAR_EVERY_MS = 30_000L
++    private const val NEAR_AGAIN_M = 1_200.0
++
++    /** Follows another of the ways found; its piece of the map comes to the phone too. */
++    fun choose(context: Context, index: Int) {
++        val app = context.applicationContext
++        val s = now.value
++        val route = s.ways.getOrNull(index) ?: return
++        if (route === s.route) return
++        prefs(app).edit { putInt("way", index) }
++        now.update { it.copy(route = route, load = null, picked = true) }
++        bring(app, Tiles.along(route), zone = false, route)
++    }
++
++    /** The ways from the server, the best first, kept on the phone; none when the answer is no way. Without [choice] only the best is asked for. */
++    private fun way(app: Context, from: Spot, heading: Double?, to: Spot, choice: Boolean): List<Route> {
+         val online = Online(app)
+         val language = when (app.resources.configuration.locales[0]?.language) {
+             "es" -> "es-ES"
+             "pt" -> "pt-BR"
+             else -> "en-US"
+         }
+-        fun link(paved: Boolean): String {
+-            val towards = heading?.let { String.format(Locale.US, ",\"heading\":%.0f,\"heading_tolerance\":60", it) }.orEmpty()
+-            val options = if (paved) ",\"costing_options\":{\"auto\":{\"exclude_unpaved\":true}}" else ""
+-            val asked = String.format(
+-                Locale.US, "{\"locations\":[{\"lat\":%.6f,\"lon\":%.6f%s},{\"lat\":%.6f,\"lon\":%.6f}],\"costing\":\"auto\"%s,\"units\":\"kilometers\",\"language\":\"%s\"}",
+-                from.lat, from.lng, towards, to.lat, to.lng, options, language,
+-            )
+-            return SERVER + URLEncoder.encode(asked, "UTF-8")
+-        }
++        fun ask(one: RouteAsk): String = online.text(SERVER + URLEncoder.encode(one.words(from, heading, to, language), "UTF-8"))
+         val paved = paved(app)
+-        val text = try {
+-            online.text(link(paved))
+-        } catch (e: Online.Refused) {
+-            // Some places have no paved road to them: better an unpaved way than none.
+-            if (!paved || !e.final) throw e
+-            online.text(link(paved = false))
++        val others = if (choice) OTHERS else 0
++        // As a motorcycle first: a car may use roads that are closed to it, such as the Eastern Tunnel of Medellín. Then what is asked for less, for a place that has no such way.
++        val tries = listOf(RouteAsk(true, paved, others = others), RouteAsk(true, false, others = others), RouteAsk(false, false, others = others)).distinct()
++        var text: String? = null
++        var asked = tries.first()
++        for ((i, one) in tries.withIndex()) {
++            try {
++                text = ask(one)
++                asked = one
++                break
++            } catch (e: Online.Refused) {
++                if (!e.final || i == tries.lastIndex) throw e
++            }
+         }
+-        val route = Route.parse(text) ?: return null
++        var kept = text?.replace('\n', ' ') ?: return emptyList()
++        var ways = Route.all(kept)
++        // With one way only, one more question: the same with no motorways is another road where there is one. That it fails takes nothing away.
++        if (ways.size == 1 && others > 0) runCatching { ask(asked.copy(calm = true, others = 0)).replace('\n', ' ') }.getOrNull()?.let {
++            kept = kept + "\n" + it
++            ways = Route.all(kept)
++        }
++        if (ways.isEmpty()) return ways
+         runCatching {
+             file(app).parentFile?.mkdirs()
+-            file(app).writeText(text)
++            file(app).writeText(kept)
+         }
+-        return route
++        return ways
+     }
+ 
++    private const val OTHERS = 2
++
+     /** Goes to what another app shared ("Parque Arví https://maps.app.goo.gl/..."). */
+     fun goShared(context: Context, text: String) {
+         read = true
+@@ -179,8 +256,9 @@ object OwnMap {
+         now.value = State(work = Work.LOOKING)
+         asking = scope.launch {
+             val near = here(app)
+-            val place = runCatching { PlaceFinder(app).shared(text, near) }.getOrNull()
+-            if (place == null) now.value = State(work = Work.NO_PLACE)
++            val found = runCatching { PlaceFinder(app).shared(text, near) }
++            val place = found.getOrNull()
++            if (place == null) now.value = State(work = if (found.isFailure) Work.NO_NETWORK else Work.NO_PLACE)
+             else go(app, if (place.name.isBlank()) place.copy(name = app.getString(R.string.map_shared)) else place)
+         }
+     }
+@@ -220,7 +298,7 @@ object OwnMap {
+         loading?.cancel()
+         loading = scope.launch {
+             val at = here(app)
+-            if (at == null) now.update { it.copy(load = null, work = Work.NO_POSITION) } else {
++            if (at == null) now.update { it.copy(load = null, work = missing(app) ?: Work.NO_POSITION) } else {
+                 download(app, Tiles.around(at, ZONE_KM), zone = true)
+                 CameraKeeper(app).bring(listOf(at))
+             }
+@@ -243,7 +321,7 @@ object OwnMap {
+     private const val CAMERAS_EVERY_M = 20_000.0
+     private const val SAME_M = 60.0
+ 
+-    /** Where the phone is: its last position when it is of this minute, else a new one; null with no permission or none in time. */
++    /** Where the phone is: its last position when it is of this minute, else a new one from whoever answers first, else the last one of today; null with no permission or none at all. */
+     @SuppressLint("MissingPermission") // checked in the first line
+     suspend fun here(context: Context): Spot? {
+         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return null
+@@ -251,23 +329,25 @@ object OwnMap {
+         val last = manager.allProviders.mapNotNull { runCatching { manager.getLastKnownLocation(it) }.getOrNull() }.maxByOrNull { it.elapsedRealtimeNanos }
+         val age = last?.let { (SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos) / NS_PER_MS }
+         if (last != null && age != null && age < FIX_FRESH_MS) return Spot(last.latitude, last.longitude)
+-        val provider = listOfNotNull(
++        val providers = listOfNotNull(
+             LocationManager.FUSED_PROVIDER.takeIf { Build.VERSION.SDK_INT >= Build.VERSION_CODES.S }, LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER,
+-        ).firstOrNull { runCatching { manager.isProviderEnabled(it) }.getOrDefault(false) }
+-        val fresh = provider?.let { name ->
+-            withTimeoutOrNull(FIX_WAIT_MS) {
+-                suspendCancellableCoroutine<Spot?> { wait ->
+-                    val signal = CancellationSignal()
+-                    wait.invokeOnCancellation { signal.cancel() }
++        ).filter { runCatching { manager.isProviderEnabled(it) }.getOrDefault(false) }
++        val fresh = if (providers.isEmpty()) null else withTimeoutOrNull(FIX_WAIT_MS) {
++            suspendCancellableCoroutine<Spot?> { wait ->
++                val signal = CancellationSignal()
++                wait.invokeOnCancellation { signal.cancel() }
++                val left = AtomicInteger(providers.size)
++                for (name in providers) runCatching {
+                     LocationManagerCompat.getCurrentLocation(manager, name, signal, Executor { it.run() }) { fix ->
+-                        if (wait.isActive) wait.resume(fix?.let { Spot(it.latitude, it.longitude) })
++                        val none = left.decrementAndGet() == 0
++                        if ((fix != null || none) && wait.isActive) runCatching { wait.resume(fix?.let { Spot(it.latitude, it.longitude) }) }
+                     }
+-                }
++                }.onFailure { left.decrementAndGet() }
+             }
+         }
+         return fresh ?: last?.takeIf { age != null && age < FIX_OLD_MS }?.let { Spot(it.latitude, it.longitude) }
+     }
+ 
+     private const val NS_PER_MS = 1_000_000L
+-    private const val FIX_OLD_MS = 30 * 60_000L
++    private const val FIX_OLD_MS = 12 * 3_600_000L
+ }
+diff --git a/app/src/main/java/com/reau/app/maps/PlaceFinder.kt b/app/src/main/java/com/reau/app/maps/PlaceFinder.kt
+index 06734f57..62e3fc7d 100644
+--- a/app/src/main/java/com/reau/app/maps/PlaceFinder.kt
++++ b/app/src/main/java/com/reau/app/maps/PlaceFinder.kt
+@@ -4,6 +4,7 @@ import android.content.Context
+ import android.location.Address
+ import android.location.Geocoder
+ import android.net.Uri
++import com.reau.app.data.RideDiagnostics
+ import java.net.URLEncoder
+ import java.util.Locale
+ 
+@@ -14,11 +15,16 @@ import java.util.Locale
+ internal class PlaceFinder(private val context: Context) {
+     private val online = Online(context)
+ 
++    /** The places of [words], none when there is no such place; throws what the network said when nothing could be asked. */
+     fun find(words: String, near: Spot?): List<MapPlace> {
+         SharedPlace.spot(words)?.let { return listOf(MapPlace(words.trim().take(MOST_LETTERS), "", it)) }
+         val phone = runCatching { byPhone(words, near) }.getOrDefault(emptyList())
+-        val names = runCatching { PhotonAnswer.parse(online.text(photon(words, near))) }.getOrDefault(emptyList())
+-        return PhotonAnswer.join(phone, names).take(MOST)
++        val names = runCatching { PhotonAnswer.parse(online.text(photon(words, near))) }
++        names.exceptionOrNull()?.let {
++            RideDiagnostics.log("map", "the search did not answer: ${it.javaClass.simpleName}")
++            if (phone.isEmpty()) throw it
++        }
++        return PhotonAnswer.join(phone, names.getOrDefault(emptyList())).take(MOST)
+     }
+ 
+     private fun photon(words: String, near: Spot?): String {
+diff --git a/app/src/main/java/com/reau/app/maps/Route.kt b/app/src/main/java/com/reau/app/maps/Route.kt
+index 086ee066..a5cdb663 100644
+--- a/app/src/main/java/com/reau/app/maps/Route.kt
++++ b/app/src/main/java/com/reau/app/maps/Route.kt
+@@ -47,7 +47,27 @@ class Route(val points: List<Spot>, val steps: List<RouteStep>, val seconds: Dou
+         return (seconds - (from.secondsBefore + (to.secondsBefore - from.secondsBefore) * part.coerceIn(0.0, 1.0))).coerceAtLeast(0.0)
+     }
+ 
++    /** The metres ridden on each road with a name. */
++    private fun roads(): Map<String, Double> {
++        val all = HashMap<String, Double>()
++        for (i in 0 until steps.size - 1) if (steps[i].road.isNotBlank()) all.merge(steps[i].road.trim(), steps[i + 1].metres - steps[i].metres, Double::plus)
++        return all
++    }
++
++    /** The one of [ways] that shares the most road with this one; between equals the first, which is the best. */
++    fun likest(ways: List<Route>): Route = ways.maxBy { way ->
++        (0..SAMPLES).count { i -> way.at(way.metres * i / SAMPLES).first.let { spot -> points.any { Geo.metres(it, spot) < NEAR_M } } }
++    }
++
++    /** Whether [other] goes, more or less, along the same roads. */
++    private fun same(other: Route): Boolean = kotlin.math.abs(metres - other.metres) < metres * ALIKE &&
++        listOf(0.25, 0.5, 0.75).all { Geo.metres(at(metres * it).first, other.at(other.metres * it).first) < ALIKE_M }
++
+     companion object {
++        private const val ALIKE = 0.05
++        private const val SAMPLES = 24
++        private const val NEAR_M = 400.0
++        private const val ALIKE_M = 800.0
+         private const val PRECISION = 1e6
+         private const val CHUNK = 5
+         private const val CHUNK_MASK = 0x1f
+@@ -55,8 +75,33 @@ class Route(val points: List<Spot>, val steps: List<RouteStep>, val seconds: Dou
+         private const val FIRST = 63
+ 
+         /** Valhalla's answer as a route, or null when it is not one. */
+-        fun parse(text: String): Route? = runCatching {
+-            val leg = Json.read(text).part("trip").part("legs").items().first()
++        fun parse(text: String): Route? = of(Json.read(text).part("trip"))
++
++        /** All the ways of [text], an answer in each line: the best of each first and then its others, without those that are the same way again. */
++        fun all(text: String): List<Route> {
++            val found = ArrayList<Route>()
++            for (line in text.lineSequence().filter { it.isNotBlank() }) {
++                val answer = Json.read(line)
++                for (trip in listOf(answer.part("trip")) + answer.part("alternates").items().map { it.part("trip") }) {
++                    val way = of(trip) ?: continue
++                    if (found.none { it.same(way) }) found += way
++                }
++            }
++            return found
++        }
++
++        /** For each of [ways] the road it is known by: the one it follows the longest that the others follow much less. */
++        fun vias(ways: List<Route>): List<String> {
++            val roads = ways.map { it.roads() }
++            return roads.mapIndexed { i, mine ->
++                val order = mine.entries.sortedByDescending { it.value }
++                val own = order.firstOrNull { (road, metres) -> roads.withIndex().none { (j, other) -> j != i && (other[road] ?: 0.0) > metres / 2 } }
++                (own ?: order.firstOrNull())?.key.orEmpty()
++            }
++        }
++
++        private fun of(trip: Any?): Route? = runCatching {
++            val leg = trip.part("legs").items().first()
+             val points = line(leg.part("shape").words())
+             require(points.size > 1)
+             val far = DoubleArray(points.size).also { for (i in 1 until points.size) it[i] = it[i - 1] + Geo.metres(points[i - 1], points[i]) }
+@@ -101,6 +146,20 @@ class Route(val points: List<Spot>, val steps: List<RouteStep>, val seconds: Dou
+     }
+ }
+ 
++/** What Valhalla is asked for: the way of a [motorcycle] or, failing that, of a car. In Colombia a motorcycle pays no toll, so the tolls neither count nor are kept away from. Pure. */
++data class RouteAsk(val motorcycle: Boolean, val paved: Boolean, /** Keeps away from the motorways, for a way that is another one. */ val calm: Boolean = false, val others: Int = 0) {
++    fun words(from: Spot, heading: Double?, to: Spot, language: String): String {
++        val kind = if (motorcycle) "motorcycle" else "auto"
++        val towards = heading?.let { String.format(Locale.US, ",\"heading\":%.0f,\"heading_tolerance\":60", it) }.orEmpty()
++        val options = "\"use_tolls\":1,\"toll_booth_cost\":0" + (if (calm) ",\"use_highways\":0" else "") + (if (paved) ",\"exclude_unpaved\":true" else "")
++        val more = if (others > 0) ",\"alternates\":$others" else ""
++        return String.format(
++            Locale.US, "{\"locations\":[{\"lat\":%.6f,\"lon\":%.6f%s},{\"lat\":%.6f,\"lon\":%.6f}],\"costing\":\"%s\",\"costing_options\":{\"%s\":{%s}}%s,\"units\":\"kilometers\",\"language\":\"%s\"}",
++            from.lat, from.lng, towards, to.lat, to.lng, kind, kind, options, more, language,
++        )
++    }
++}
++
+ /** The turn card of a manoeuvre of the route. */
+ object RouteCards {
+     private const val ENTER = 26
+diff --git a/app/src/main/java/com/reau/app/maps/TileKeeper.kt b/app/src/main/java/com/reau/app/maps/TileKeeper.kt
+index 7c794c21..1e087574 100644
+--- a/app/src/main/java/com/reau/app/maps/TileKeeper.kt
++++ b/app/src/main/java/com/reau/app/maps/TileKeeper.kt
+@@ -2,6 +2,7 @@ package com.reau.app.maps
+ 
+ import android.content.Context
+ import com.reau.app.data.RideDiagnostics
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.SupervisorJob
+@@ -16,6 +17,7 @@ import java.io.IOException
+ import java.util.concurrent.ConcurrentHashMap
+ import java.util.concurrent.atomic.AtomicInteger
+ import java.util.concurrent.atomic.AtomicLong
++import java.util.zip.GZIPInputStream
+ 
+ /**
+  * The squares of the map: in memory, on the phone's disk and at OpenFreeMap (free, with no key; © OpenMapTiles, data from OpenStreetMap). A square is asked for once and kept, so the
+@@ -35,6 +37,13 @@ internal class TileKeeper private constructor(context: Context) {
+         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TileKey, MapTile>?): Boolean = size > IN_MEMORY
+     }
+ 
++    /** Why the last square asked for did not come: null when it did. */
++    enum class Trouble { NO_NETWORK, NO_ANSWER }
++
++    @Volatile var trouble: Trouble? = null
++        private set
++    private val toldAtMs = AtomicLong(Long.MIN_VALUE / 2)
++
+     /** Goes up with every square that comes in, so a map that stands still knows it has something new to draw. */
+     val arrived = AtomicInteger()
+     @Volatile private var pattern: String? = null
+@@ -70,7 +79,17 @@ internal class TileKeeper private constructor(context: Context) {
+         val kept = if (file.exists()) runCatching { file.inputStream().use(MapTile::read) }.getOrNull() else null
+         if (kept != null && System.currentTimeMillis() - file.lastModified() < KEEP_MS) return kept
+         if (kept != null) put(key, kept)
+-        return runCatching { gate.withPermit { fetch(key).first } }.getOrDefault(kept)
++        return runCatching { gate.withPermit { fetch(key).first } }.onSuccess { trouble = null }.onFailure(::told).getOrDefault(kept)
++    }
++
++    /** A failure to the ride log, once a minute at most and with no word of where the rider is. */
++    private fun told(failure: Throwable) {
++        if (failure is CancellationException) return
++        trouble = if (failure is Online.NoNetwork) Trouble.NO_NETWORK else Trouble.NO_ANSWER
++        val now = System.currentTimeMillis()
++        if (now - toldAtMs.get() < TELL_MS) return
++        toldAtMs.set(now)
++        RideDiagnostics.log("map", "a square did not come: ${failure.javaClass.simpleName}: ${failure.message.orEmpty().take(TELL_LETTERS)}")
+     }
+ 
+     /** The square from the server, kept on the disk, and the bytes it took. */
+@@ -82,7 +101,7 @@ internal class TileKeeper private constructor(context: Context) {
+             if (e.code != GONE) throw e
+             online.bytes(link(key, renew = true))
+         }
+-        val tile = VectorTile.read(bytes)
++        val tile = VectorTile.read(unpacked(bytes))
+         val file = file(key)
+         file.parentFile?.mkdirs()
+         val part = File(file.path + PART)
+@@ -91,6 +110,10 @@ internal class TileKeeper private constructor(context: Context) {
+         return tile to bytes.size
+     }
+ 
++    /** The server sends the squares packed; Android unpacks them by itself unless something on the way hid that they are. */
++    private fun unpacked(bytes: ByteArray): ByteArray =
++        if (bytes.size > 2 && bytes[0] == GZIP_1 && bytes[1] == GZIP_2) GZIPInputStream(bytes.inputStream()).use { it.readBytes() } else bytes
++
+     private fun link(key: TileKey, renew: Boolean): String {
+         val found = pattern?.takeUnless { renew } ?: Json.read(online.text(SERVER)).part("tiles").items().firstOrNull().words()
+             .also { if (!it.startsWith(HOME)) throw IOException("the map's address was not understood") }
+@@ -123,7 +146,11 @@ internal class TileKeeper private constructor(context: Context) {
+                         failures.set(0)
+                         bytes.addAndGet(size.toLong())
+                         done.incrementAndGet()
+-                    }.onFailure { failures.incrementAndGet() }
++                        trouble = null
++                    }.onFailure {
++                        failures.incrementAndGet()
++                        told(it)
++                    }
+                     on(Load(done.get(), wanted.size, false, true))
+                 }
+             }
+@@ -163,7 +190,11 @@ internal class TileKeeper private constructor(context: Context) {
+         private const val LOAD = 0.75f
+         private const val GONE = 404
+         private const val KEEP_MS = 60L * 24 * 3_600_000
+-        private const val RETRY_MS = 20_000L
++        private const val RETRY_MS = 6_000L
++        private const val TELL_MS = 60_000L
++        private const val TELL_LETTERS = 80
++        private const val GZIP_1 = 0x1f.toByte()
++        private const val GZIP_2 = 0x8b.toByte()
+         private const val MOST_FAILURES = 12
+         private const val MEGA = 1_000_000L
+         private const val MOST_DISK = 900 * MEGA
+diff --git a/app/src/main/java/com/reau/app/phone/QuickCalls.kt b/app/src/main/java/com/reau/app/phone/QuickCalls.kt
+new file mode 100644
+index 00000000..dd30793c
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/phone/QuickCalls.kt
+@@ -0,0 +1,48 @@
++package com.reau.app.phone
++
++import android.Manifest
++import android.annotation.SuppressLint
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.net.Uri
++import android.os.Bundle
++import android.provider.ContactsContract
++import android.telecom.TelecomManager
++import androidx.core.content.edit
++import com.reau.app.dash.Person
++
++/**
++ * The few people the rider calls from the motorcycle. Each is picked on the phone in Android's own list of contacts, which gives Cleo that one and no other: the contacts are never read.
++ * They stay on this phone, and neither a name nor a number is ever written to the log.
++ */
++object QuickCalls {
++    private const val KEY = "people"
++
++    private fun prefs(context: Context) = context.applicationContext.getSharedPreferences("cleo_calls", Context.MODE_PRIVATE)
++
++    fun people(context: Context): List<Person> = prefs(context).getString(KEY, null).orEmpty().lines().mapNotNull(Person::read)
++
++    fun save(context: Context, people: List<Person>) = prefs(context).edit { putString(KEY, people.joinToString("\n") { it.keep() }) }
++
++    fun allowed(context: Context): Boolean = context.checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
++
++    /** Android's own list, of the numbers. */
++    fun pick(): Intent = Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI)
++
++    /** The one who was picked, or null. */
++    fun picked(context: Context, answer: Uri?): Person? = runCatching {
++        val asked = arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER)
++        context.contentResolver.query(answer ?: return null, asked, null, null, null)?.use { row ->
++            if (!row.moveToFirst()) null else Person(row.getString(0).orEmpty(), row.getString(1).orEmpty()).takeIf { it.number.isNotBlank() }
++        }
++    }.getOrNull()
++
++    /** Calls [person] with the phone's own telephone, which takes the sound to the helmet as in any call; false without the permission. */
++    @SuppressLint("MissingPermission") // asked in the first line
++    fun call(context: Context, person: Person): Boolean {
++        if (!allowed(context)) return false
++        val telephone = context.getSystemService(TelecomManager::class.java) ?: return false
++        return runCatching { telephone.placeCall(Uri.fromParts("tel", person.number, null), Bundle()) }.isSuccess
++    }
++}
+diff --git a/app/src/main/java/com/reau/app/service/CleoDash.kt b/app/src/main/java/com/reau/app/service/CleoDash.kt
+index 9b3bcf2d..e93aa691 100644
+--- a/app/src/main/java/com/reau/app/service/CleoDash.kt
++++ b/app/src/main/java/com/reau/app/service/CleoDash.kt
+@@ -30,6 +30,7 @@ import com.reau.app.dash.TurnCards
+ import com.reau.app.data.RideDiagnostics
+ import com.reau.app.garage.GarageStore
+ import com.reau.app.garage.MapApp
++import com.reau.app.maps.Spot
+ import com.reau.app.rides.RideRecorder
+ import com.reau.app.rides.RideStore
+ import com.reau.app.settings.REauSettings
+@@ -66,6 +67,8 @@ internal class CleoDash(
+     private val showCarMap: () -> Unit,
+     /** One of Cleo's own screens came to the glass or left it. */
+     private val ownChanged: () -> Unit,
++    /** Whether a menu covers the glass: what is under it is not drawn, so that the menu's own steps go out at once. */
++    private val menuUp: () -> Boolean,
+ ) {
+     private val screens = OwnScreens()
+     private val keeper = CameraKeeper(context)
+@@ -228,7 +231,7 @@ internal class CleoDash(
+         }
+         val card = top(now, next?.first, up).let { if (screen == null) it else it?.camera?.let { camera -> TopCard(null, camera, null) } }
+         if (up == PickerEntry.OWN_MAP) {
+-            map.frame(cameras, card?.turn != null)?.let(compositor::setOwnPicture)
++            if (!menuUp()) map.frame(cameras, card?.turn != null)?.let(compositor::setOwnPicture)
+             mapShown = true
+             screenShown = null
+         } else if (screen != screenShown || mapShown) {
+@@ -265,10 +268,18 @@ internal class CleoDash(
+         val onMap = up == PickerEntry.OWN_MAP || up == null && AaScreens.watch.screen.value == AaScreen.NAV
+         val turn = if (mapIsOwn) next else next.takeIf { now.turnOnTop && onMap }
+         val camera = if (now.cameraAlerts) camera() else null
+-        val hint = context.getString(R.string.joystick_wake).takeIf { now.turnOnTop && onMap && joystickAsleep() } ?: rain(now)
++        val hint = bareMap(up) ?: context.getString(R.string.joystick_wake).takeIf { now.turnOnTop && onMap && joystickAsleep() } ?: rain(now)
+         return TopCard(turn, camera, hint).takeIf { turn != null || camera != null || hint != null }
+     }
+ 
++    /** The own map with no streets yet says why, in the place of the hints. */
++    private fun bareMap(up: PickerEntry?): String? = if (up != PickerEntry.OWN_MAP) null else when (map.bare) {
++        OwnMapDash.Bare.COMING -> context.getString(R.string.map_dash_coming)
++        OwnMapDash.Bare.NO_NETWORK -> context.getString(R.string.map_dash_no_network)
++        OwnMapDash.Bare.NO_ANSWER -> context.getString(R.string.map_dash_no_answer)
++        null -> null
++    }
++
+     /** The rain of the next hour, said for a few seconds and not again for a while. */
+     private fun rain(now: REauSettings): String? {
+         if (!now.rainAlerts) return null
+@@ -329,6 +340,8 @@ internal class CleoDash(
+             fix = null
+         } else if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+             listening = runCatching { manager.requestLocationUpdates(LocationManager.GPS_PROVIDER, FIX_MS, 0f, listener, Looper.getMainLooper()) }.isSuccess
++            if (mapIsOwn) manager.allProviders.mapNotNull { runCatching { manager.getLastKnownLocation(it) }.getOrNull() }.maxByOrNull { it.elapsedRealtimeNanos }
++                ?.let { map.seed(Spot(it.latitude, it.longitude)) }
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/reau/app/service/LiveSides.kt b/app/src/main/java/com/reau/app/service/LiveSides.kt
+index f09e974c..634c4ede 100644
+--- a/app/src/main/java/com/reau/app/service/LiveSides.kt
++++ b/app/src/main/java/com/reau/app/service/LiveSides.kt
+@@ -654,6 +654,8 @@ internal class LiveSides(
+ 
+     private val appPicker = com.reau.app.dash.AppPicker()
+     private val gridKeys = com.reau.app.dash.AppGridKeys()
++    private val callList = com.reau.app.dash.PeoplePicker()
++    @Volatile private var callPeople: List<com.reau.app.dash.Person> = emptyList()
+ 
+     /** The joystick was used since Android Auto's session began: what is on the glass is the rider's choice. */
+     @Volatile private var pressedInSession = false
+@@ -702,6 +704,7 @@ internal class LiveSides(
+         CleoDash(
+             appContext, scope, compositor, { tuned }, { session.turnCard() }, { session.inMapMode }, setup.night,
+             showCarMap = { receiver?.sendInput(AaCommand.Key(com.reau.app.aa.ServiceDiscoveryResponse.KEY_NAVIGATION)) }, ownChanged = ::showBadge,
++            menuUp = { pickerCard.current() != null },
+         )
+     }
+ 
+@@ -736,11 +739,13 @@ internal class LiveSides(
+         val now = com.reau.app.util.MonotonicClock.nowMs()
+         if (joystick.callForLog() != com.reau.app.phone.CallState.IDLE || joystick.wouldDrop(event, now)) {
+             appPicker.close()
++            callList.close()
+             pickerCard.clear()
+             return false
+         }
+         val where = JoystickMap.whereOf(event)
+         if (where == null && event !is com.reau.app.dash.protocol.DashButtonEvent.JoystickBack) return false
++        callList.press(where?.second, now)?.let { return callStep(it, open) }
+         val screen = com.reau.app.aa.AaScreens.watch.screen.value
+         // In the simple mode down opens it in the dash's map mode too, except over Android Auto's own grid, where down opens what has the focus.
+         val mapDown = settings.simpleMode && where == (JoystickBindings.Mode.MAP to JoystickBindings.Control.DOWN) &&
+@@ -767,10 +772,66 @@ internal class LiveSides(
+         return true
+     }
+ 
++    /** The call list on the glass ([com.reau.app.dash.PeoplePicker]): its names, Android Auto's own phone at the end. */
++    private fun showCallList(marked: Int) {
++        val people = callPeople
++        pickerCard.show(
++            com.reau.app.dash.PickerCard(
++                people.map { com.reau.app.dash.PickerEntry.CALLS } + com.reau.app.dash.PickerEntry.ALL, people.map { it.name } + appContext.getString(R.string.calls_all), marked,
++                appContext.getString(if (marked < people.size) R.string.calls_hint else R.string.picker_hint), people.map { it.initial } + "",
++            ),
++            com.reau.app.dash.PeoplePicker.SHOW_MS,
++        )
++    }
++
++    private fun callStep(step: com.reau.app.dash.PeoplePicker.Step, open: (AaCommand) -> Unit): Boolean {
++        when (step) {
++            is com.reau.app.dash.PeoplePicker.Step.Show -> showCallList(step.marked)
++            is com.reau.app.dash.PeoplePicker.Step.Pick -> callPicked(step.index, open)
++            com.reau.app.dash.PeoplePicker.Step.Wait -> scope.launch {
++                delay(com.reau.app.dash.AppPicker.CENTRE_WAIT_MS)
++                callList.due(com.reau.app.util.MonotonicClock.nowMs())?.let { callPicked(it.index, open) }
++            }
++            com.reau.app.dash.PeoplePicker.Step.Close -> pickerCard.clear()
++            com.reau.app.dash.PeoplePicker.Step.Ignore -> Unit
++        }
++        return true
++    }
++
++    /** Calls who was chosen, or opens Android Auto's phone for the last place. The log says neither the name nor the number. */
++    private fun callPicked(index: Int, open: (AaCommand) -> Unit) {
++        val one = callPeople.getOrNull(index) ?: return openEntry(com.reau.app.dash.PickerEntry.CALLS, open)
++        val called = com.reau.app.phone.QuickCalls.call(appContext, one)
++        RideDiagnostics.log("dash", "call list: ${if (called) "calling" else "could not call"}")
++        pickerCard.show(
++            com.reau.app.dash.PickerCard(
++                listOf(com.reau.app.dash.PickerEntry.CALLS), listOf(one.name), 0, appContext.getString(if (called) R.string.calls_calling else R.string.calls_denied), listOf(one.initial),
++            ),
++            if (called) CALLING_SHOW_MS else com.reau.app.dash.AppPicker.SHOW_MS,
++        )
++    }
++
+     private fun openPicked(entry: com.reau.app.dash.PickerEntry, open: (AaCommand) -> Unit) {
++        if (entry == com.reau.app.dash.PickerEntry.CALLS) {
++            callPeople = com.reau.app.phone.QuickCalls.people(appContext)
++            if (callPeople.isNotEmpty()) {
++                callList.open(callPeople.size + 1, com.reau.app.util.MonotonicClock.nowMs())
++                RideDiagnostics.log("dash", "app picker: opens the call list")
++                return showCallList(0)
++            }
++        }
++        openEntry(entry, open)
++    }
++
++    private fun openEntry(entry: com.reau.app.dash.PickerEntry, open: (AaCommand) -> Unit) {
+         if (!entry.own) open(AaCommand.Key(entry.keycode))
+         cleo.open(entry)
+-        if (entry == com.reau.app.dash.PickerEntry.ALL) gridKeys.gridOpened(com.reau.app.util.MonotonicClock.nowMs()) else gridKeys.gridLeft()
++        val now = com.reau.app.util.MonotonicClock.nowMs()
++        when (entry) {
++            com.reau.app.dash.PickerEntry.ALL -> gridKeys.gridOpened(now)
++            com.reau.app.dash.PickerEntry.CALLS -> gridKeys.phoneOpened(now)
++            else -> gridKeys.gridLeft()
++        }
+         pickerCard.clear()
+         RideDiagnostics.log("dash", "app picker: opens ${entry.name.lowercase()}")
+     }
+@@ -2180,6 +2241,8 @@ private const val MAP_FIRST_MS = 2_500L
+ private const val MAP_LEFT = 0x14
+ private const val MAP_RIGHT = 0x13
+ private const val MESSAGE_ANSWER_SHOW_MS = 3_000L
++/** How long the name of who is being called stays: until the call's own card comes. */
++private const val CALLING_SHOW_MS = 3_000L
+ 
+ /** How often the weather is looked at (the fetch itself waits [com.reau.app.weather.WeatherKeeper.REFRESH_MS]). */
+ private const val WEATHER_POLL_MS = 60_000L
+diff --git a/app/src/main/java/com/reau/app/service/OwnMapDash.kt b/app/src/main/java/com/reau/app/service/OwnMapDash.kt
+index f01cc1f2..1959e88b 100644
+--- a/app/src/main/java/com/reau/app/service/OwnMapDash.kt
++++ b/app/src/main/java/com/reau/app/service/OwnMapDash.kt
+@@ -76,6 +76,19 @@ internal class OwnMapDash(private val context: Context, private val night: () ->
+         steps = if (by == null) 0 else MapView.steps(steps, by)
+     }
+ 
++    /** What to say while there is not one street to draw; null when there are. */
++    enum class Bare { COMING, NO_NETWORK, NO_ANSWER }
++
++    @Volatile var bare: Bare? = null
++        private set
++    private var bareAtMs = 0L
++
++    /** Where the phone was last, so there is a map before the first position of the ride. */
++    @Synchronized
++    fun seed(at: Spot) {
++        if (eye == null) eye = at
++    }
++
+     /** Whether there is a way being followed. */
+     val going: Boolean get() = OwnMap.state.value.place != null
+ 
+@@ -86,10 +99,11 @@ internal class OwnMapDash(private val context: Context, private val night: () ->
+         val state = OwnMap.state.value
+         val route = state.route
+         if (route == null) {
++            OwnMap.nearby(context, Spot(at.latitude, at.longitude))
+             guide = null
+             progress = null
+             // A way that could not be had for want of signal is asked for again as the ride goes on.
+-            if (state.place != null && (state.work == OwnMap.Work.NO_NETWORK || state.work == OwnMap.Work.NO_POSITION)) askAgain(at)
++            if (state.place != null && (state.work != OwnMap.Work.NO_ROUTE && state.work != OwnMap.Work.NO_PLACE)) askAgain(at)
+             return
+         }
+         val following = guide?.takeIf { it.route === route } ?: started(route)
+@@ -143,6 +157,7 @@ internal class OwnMapDash(private val context: Context, private val night: () ->
+                 OwnMap.Work.NO_NETWORK -> wait(R.string.map_no_signal)
+                 OwnMap.Work.NO_ROUTE, OwnMap.Work.NO_PLACE -> wait(R.string.map_no_way)
+                 OwnMap.Work.NO_POSITION -> wait(R.string.map_wait_gps)
++                OwnMap.Work.NO_PERMISSION, OwnMap.Work.LOCATION_OFF -> wait(R.string.map_dash_no_place)
+                 OwnMap.Work.NONE -> null
+             }
+             now == null -> null
+@@ -175,6 +190,18 @@ internal class OwnMapDash(private val context: Context, private val night: () ->
+             nightNow = runCatching(night).getOrDefault(false)
+         }
+         val view = MapView.dash(seen, heading, scale)
++        // Asked for at every look, also with nothing new to draw: standing still, a square that failed was never asked for again (motorcycle, 30/12/2026).
++        val here = squares(view)
++        if (here.isEmpty()) {
++            if (bare == null) bareAtMs = now
++            bare = when (tiles.trouble) {
++                TileKeeper.Trouble.NO_NETWORK -> Bare.NO_NETWORK
++                TileKeeper.Trouble.NO_ANSWER -> if (now - bareAtMs > BARE_PATIENCE_MS) Bare.NO_ANSWER else Bare.COMING
++                null -> Bare.COMING
++            }
++        } else {
++            bare = null
++        }
+         val credit = now - openedAtMs < CREDIT_MS
+         val clock = if (android.text.format.DateFormat.is24HourFormat(context)) "H:mm" else "h:mm"
+         val arrival = done?.let { SimpleDateFormat(clock, locale).format(Date(System.currentTimeMillis() + (it.seconds * MS).toLong())) }.orEmpty()
+@@ -187,7 +214,7 @@ internal class OwnMapDash(private val context: Context, private val night: () ->
+         drawn = mark
+         val near = cameras.map { Spot(it.lat, it.lng) }.filter { Geo.metres(it, seen) < CAMERAS_M }
+         return MapScene(
+-            view, squares(view), nightNow, route, if (done?.lost == true) done.metres else metres, done?.step?.takeIf { RouteCards.matters(it) }?.metres, state.place?.spot, near,
++            view, here, nightNow, route, if (done?.lost == true) done.metres else metres, done?.step?.takeIf { RouteCards.matters(it) }?.metres, state.place?.spot, near,
+             left = arrival, right = left, foot = if (credit) CREDIT else "", taken = if (cards) TAKEN else null,
+         )
+     }
+@@ -245,6 +272,7 @@ internal class OwnMapDash(private val context: Context, private val night: () ->
+         const val ARRIVED_SHOW_MS = 15_000L
+         const val NIGHT_EVERY_MS = 60_000L
+         const val CREDIT_MS = 8_000L
++        const val BARE_PATIENCE_MS = 12_000L
+         const val CAMERAS_M = 6_000.0
+         const val ON_ROUTE_M = 30.0
+         const val ON_MOST_S = 2.0
+diff --git a/app/src/main/java/com/reau/app/settings/AppPermissions.kt b/app/src/main/java/com/reau/app/settings/AppPermissions.kt
+index 41fe6c11..86bfa092 100644
+--- a/app/src/main/java/com/reau/app/settings/AppPermissions.kt
++++ b/app/src/main/java/com/reau/app/settings/AppPermissions.kt
+@@ -34,6 +34,7 @@ object AppPermissions {
+         Explained(P + "POST_NOTIFICATIONS", Kind.ASKED, R.string.perm_notifications_title, R.string.perm_notifications_why),
+         Explained(P + "ANSWER_PHONE_CALLS", Kind.ASKED, R.string.perm_answer_calls_title, R.string.perm_answer_calls_why),
+         Explained(P + "READ_PHONE_STATE", Kind.ASKED, R.string.perm_phone_state_title, R.string.perm_phone_state_why),
++        Explained(P + "CALL_PHONE", Kind.ASKED, R.string.perm_call_title, R.string.perm_call_why),
+         Explained(P + "RECORD_AUDIO", Kind.ASKED, R.string.perm_microphone_title, R.string.perm_microphone_why),
+         Explained(PodPermissions.SCAN, Kind.ASKED, R.string.perm_nearby_title, R.string.perm_nearby_why),
+         Explained(PodPermissions.CONNECT, Kind.ASKED, R.string.perm_nearby_title, R.string.perm_nearby_why),
+diff --git a/app/src/main/java/com/reau/app/ui/CleoCalls.kt b/app/src/main/java/com/reau/app/ui/CleoCalls.kt
+new file mode 100644
+index 00000000..cc17662d
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/ui/CleoCalls.kt
+@@ -0,0 +1,50 @@
++package com.reau.app.ui
++
++import android.Manifest
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.res.stringResource
++import com.reau.app.R
++import com.reau.app.dash.Person
++import com.reau.app.phone.QuickCalls
++import com.reau.app.ui.components.ActionsRow
++import com.reau.app.ui.components.NavRow
++import com.reau.app.ui.components.RowAction
++import com.reau.app.ui.components.SettingsGroup
++
++/** The people of the motorcycle's own call list: who is in it, and the way to put another one in. */
++@Composable
++internal fun QuickCallsGroup() {
++    val context = LocalContext.current
++    var people by remember { mutableStateOf(QuickCalls.people(context)) }
++    var allowed by remember { mutableStateOf(QuickCalls.allowed(context)) }
++    fun keep(all: List<Person>) {
++        people = all
++        QuickCalls.save(context, all)
++    }
++    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed = it }
++    val pick = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { answer ->
++        val one = QuickCalls.picked(context, answer.data?.data) ?: return@rememberLauncherForActivityResult
++        keep(Person.add(people, one))
++        if (!QuickCalls.allowed(context)) ask.launch(Manifest.permission.CALL_PHONE)
++    }
++    val rows = ArrayList<@Composable () -> Unit>()
++    people.forEachIndexed { i, one ->
++        rows += {
++            ActionsRow(one.name, listOf(RowAction(stringResource(R.string.map_stop), "call_out_$i", onClick = { keep(people - one) })), sub = one.number, tag = "call_$i")
++        }
++    }
++    if (people.isNotEmpty() && !allowed) rows += {
++        NavRow(stringResource(R.string.calls_allow), { ask.launch(Manifest.permission.CALL_PHONE) }, "calls_allow", stringResource(R.string.calls_allow_sub))
++    }
++    if (people.size < Person.MOST) rows += {
++        NavRow(stringResource(R.string.calls_add), { runCatching { pick.launch(QuickCalls.pick()) } }, "calls_add", stringResource(R.string.calls_add_sub))
++    }
++    SettingsGroup(null, stringResource(R.string.calls_group), rows, tag = "group_calls")
++}
+diff --git a/app/src/main/java/com/reau/app/ui/CleoMap.kt b/app/src/main/java/com/reau/app/ui/CleoMap.kt
+index 08a56d0d..ea496ef2 100644
+--- a/app/src/main/java/com/reau/app/ui/CleoMap.kt
++++ b/app/src/main/java/com/reau/app/ui/CleoMap.kt
+@@ -2,9 +2,14 @@
+ 
+ package com.reau.app.ui
+ 
++import android.Manifest
+ import android.content.Context
++import android.content.Intent
+ import android.net.Uri
++import android.provider.Settings
+ import android.text.format.DateFormat
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.annotation.DrawableRes
+ import androidx.compose.foundation.Image
+ import androidx.compose.foundation.background
+@@ -21,6 +26,7 @@ import androidx.compose.foundation.layout.heightIn
+ import androidx.compose.foundation.layout.imePadding
+ import androidx.compose.foundation.layout.padding
+ import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.selection.selectable
+ import androidx.compose.foundation.shape.RoundedCornerShape
+ import androidx.compose.foundation.text.KeyboardActions
+ import androidx.compose.foundation.text.KeyboardOptions
+@@ -30,8 +36,10 @@ import androidx.compose.material3.OutlinedTextField
+ import androidx.compose.material3.Text
+ import androidx.compose.material3.TextButton
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.remember
+ import androidx.compose.runtime.saveable.rememberSaveable
+@@ -49,6 +57,9 @@ import androidx.compose.ui.semantics.Role
+ import androidx.compose.ui.text.input.ImeAction
+ import androidx.compose.ui.text.style.TextAlign
+ import androidx.compose.ui.unit.dp
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.LifecycleEventObserver
++import androidx.lifecycle.compose.LocalLifecycleOwner
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import com.reau.app.R
+ import com.reau.app.garage.GarageStore
+@@ -73,12 +84,12 @@ import com.reau.app.ui.components.SettingsGroup
+ import com.reau.app.ui.components.SwitchRow
+ import com.reau.app.ui.components.hairline
+ import com.reau.app.ui.theme.LocalREauDark
+-import kotlinx.coroutines.Dispatchers
+-import kotlinx.coroutines.delay
+-import kotlinx.coroutines.withContext
+ import java.text.DecimalFormatSymbols
+ import java.util.Date
+ import kotlin.math.roundToInt
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.withContext
+ 
+ /** What the search is for: any place, the rider's home or work to be kept, or a petrol station. */
+ enum class Finding { PLACE, HOME, WORK, FUEL }
+@@ -93,6 +104,13 @@ private const val MS = 1000L
+ internal fun MapPart(app: MapApp, onApp: (MapApp) -> Unit, say: (String) -> Unit) {
+     val context = LocalContext.current
+     LaunchedEffect(Unit) { OwnMap.load(context) }
++    val owner = LocalLifecycleOwner.current
++    // On coming back from the phone's settings what waited for them is tried again, and the streets around are kept for the ride.
++    DisposableEffect(owner, app) {
++        val watch = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME && app == MapApp.OWN) OwnMap.back(context) }
++        owner.lifecycle.addObserver(watch)
++        onDispose { owner.lifecycle.removeObserver(watch) }
++    }
+     val names = mapOf(MapApp.OWN to R.string.map_choice_own, MapApp.WAZE to R.string.places_waze, MapApp.GOOGLE to R.string.map_choice_google)
+     val lines = mapOf(MapApp.OWN to R.string.map_choice_own_sub, MapApp.WAZE to R.string.map_choice_car_sub, MapApp.GOOGLE to R.string.map_choice_car_sub)
+     SettingsGroup(null, null, listOf({
+@@ -167,6 +185,12 @@ private fun Going(state: OwnMap.State) {
+     val colors = MaterialTheme.colorScheme
+     val place = state.place
+     val route = state.route
++    val open: (Intent) -> Unit = { runCatching { context.startActivity(it) } }
++    // Refused twice, Android no longer asks: then only its own page of the app can allow it.
++    val allow = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { answers ->
++        if (answers[Manifest.permission.ACCESS_FINE_LOCATION] == true && place != null) OwnMap.go(context, place)
++        else open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
++    }
+     Column(Modifier.fillMaxWidth().card().padding(bottom = 6.dp).testTag("map_going")) {
+         if (route != null) RoutePicture(route)
+         Column(Modifier.padding(start = 18.dp, end = 18.dp, top = 14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+@@ -174,6 +198,8 @@ private fun Going(state: OwnMap.State) {
+             val line = when (state.work) {
+                 OwnMap.Work.LOOKING -> stringResource(R.string.map_looking)
+                 OwnMap.Work.NO_POSITION -> stringResource(R.string.map_no_position)
++                OwnMap.Work.NO_PERMISSION -> stringResource(R.string.map_no_permission)
++                OwnMap.Work.LOCATION_OFF -> stringResource(R.string.map_location_off)
+                 OwnMap.Work.NO_NETWORK -> stringResource(R.string.map_no_network)
+                 OwnMap.Work.NO_ROUTE -> stringResource(R.string.map_no_way_long)
+                 OwnMap.Work.NO_PLACE -> stringResource(R.string.map_no_place)
+@@ -182,21 +208,57 @@ private fun Going(state: OwnMap.State) {
+             if (line.isNotEmpty()) Text(line, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
+             state.load?.takeUnless { it.zone }?.let { Text(loadLine(it), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant) }
+         }
++        if (state.ways.size > 1 && route != null) Ways(state.ways, route) { OwnMap.choose(context, it) }
+         Row(Modifier.padding(horizontal = 6.dp)) {
+             val failed = state.work != OwnMap.Work.NONE && state.work != OwnMap.Work.LOOKING
+-            if (failed && place != null) TextButton({ OwnMap.go(context, place) }, Modifier.testTag("map_again")) { Text(stringResource(R.string.map_try_again)) }
++            when (state.work) {
++                OwnMap.Work.NO_PERMISSION -> TextButton({ allow.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) }, Modifier.testTag("map_allow")) {
++                    Text(stringResource(R.string.map_allow))
++                }
++                OwnMap.Work.LOCATION_OFF -> TextButton({ open(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }, Modifier.testTag("map_turn_on")) { Text(stringResource(R.string.map_turn_on)) }
++                else -> if (failed && place != null) TextButton({ OwnMap.go(context, place) }, Modifier.testTag("map_again")) { Text(stringResource(R.string.map_try_again)) }
++            }
+             TextButton({ CleoNow.finding = Finding.PLACE }, Modifier.testTag("map_other")) { Text(stringResource(R.string.map_other)) }
+             TextButton({ OwnMap.stop(context) }, Modifier.testTag("map_stop")) { Text(stringResource(R.string.map_stop)) }
+         }
+     }
+ }
+ 
++/** The ways that were found, each by its road, its kilometres and its time; the one that is followed has the mark. */
++@Composable
++private fun Ways(ways: List<Route>, chosen: Route, onChoose: (Int) -> Unit) {
++    val context = LocalContext.current
++    val colors = MaterialTheme.colorScheme
++    val names = remember(ways) { Route.vias(ways) }
++    Column(Modifier.padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
++        ways.forEachIndexed { i, way ->
++            val on = way === chosen
++            val shape = RoundedCornerShape(14.dp)
++            Column(
++                Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(shape).background(if (on) colors.primary.copy(alpha = 0.16f) else colors.surfaceContainer)
++                    .border(if (on) 2.dp else 1.dp, if (on) colors.primary else hairline(0.3f), shape)
++                    .selectable(selected = on, role = Role.RadioButton) { onChoose(i) }.padding(horizontal = 14.dp, vertical = 10.dp).testTag("way_$i"),
++            ) {
++                val name = names[i]
++                Text(
++                    if (name.isEmpty()) stringResource(R.string.map_way_number, i + 1) else stringResource(R.string.map_way_by, name),
++                    style = MaterialTheme.typography.titleMedium, color = colors.onSurface, maxLines = 1,
++                )
++                Text("${RouteCards.distance(way.metres, comma(context))} · ${time(context, way)}", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
++            }
++        }
++    }
++}
++
++private fun time(context: Context, route: Route): String {
++    val minutes = (route.seconds / MINUTE_S).roundToInt()
++    return if (minutes < HOUR_MIN) context.getString(R.string.map_minutes, minutes) else context.getString(R.string.map_hours, minutes / HOUR_MIN, minutes % HOUR_MIN)
++}
++
+ /** "23 km · 45 min · llegas 12:45", from the start of the way. */
+ private fun summary(context: Context, route: Route): String {
+-    val minutes = (route.seconds / MINUTE_S).roundToInt()
+-    val time = if (minutes < HOUR_MIN) context.getString(R.string.map_minutes, minutes) else context.getString(R.string.map_hours, minutes / HOUR_MIN, minutes % HOUR_MIN)
+     val clock = DateFormat.getTimeFormat(context).format(Date(System.currentTimeMillis() + (route.seconds * MS).toLong()))
+-    return context.getString(R.string.map_summary, RouteCards.distance(route.metres, comma(context)), time, clock)
++    return context.getString(R.string.map_summary, RouteCards.distance(route.metres, comma(context)), time(context, route), clock)
+ }
+ 
+ private fun comma(context: Context): Boolean = DecimalFormatSymbols.getInstance(context.resources.configuration.locales[0]).decimalSeparator == ','
+@@ -245,18 +307,21 @@ internal fun FindScreen(finding: Finding, onDone: () -> Unit) {
+     var asked by rememberSaveable { mutableStateOf("") }
+     var found by remember { mutableStateOf<List<MapPlace>?>(null) }
+     var busy by remember { mutableStateOf(false) }
++    var offline by remember { mutableStateOf(false) }
++    var turn by remember { mutableIntStateOf(0) }
+     val nearby = finding == Finding.FUEL
+     LaunchedEffect(words) {
+         if (nearby || words.trim().length < LEAST_LETTERS) return@LaunchedEffect
+         delay(TYPING_MS)
+         asked = words.trim()
+     }
+-    LaunchedEffect(asked, nearby) {
++    LaunchedEffect(asked, nearby, turn) {
+         if (!nearby && asked.isEmpty()) return@LaunchedEffect
+         busy = true
++        offline = false
+         found = withContext(Dispatchers.IO) {
+             if (nearby) runCatching { OwnMap.fuel(context) }.getOrNull().orEmpty().map { (place, metres) -> place.copy(detail = RouteCards.distance(metres, comma(context))) }
+-            else PlaceFinder(context).find(asked, OwnMap.here(context))
++            else runCatching { PlaceFinder(context).find(asked, OwnMap.here(context)) }.onFailure { offline = true }.getOrDefault(emptyList())
+         }
+         busy = false
+     }
+@@ -291,6 +356,10 @@ internal fun FindScreen(finding: Finding, onDone: () -> Unit) {
+         val shown = found
+         when {
+             busy -> Quiet(stringResource(R.string.map_searching))
++            shown != null && offline -> {
++                Quiet(stringResource(R.string.map_find_offline))
++                TextButton({ turn++ }, Modifier.testTag("find_again")) { Text(stringResource(R.string.map_try_again)) }
++            }
+             shown != null && shown.isEmpty() -> Quiet(stringResource(if (nearby) R.string.map_no_fuel else R.string.map_nothing))
+             shown != null -> PlaceRows(null, shown, pick)
+             else -> {
+diff --git a/app/src/main/java/com/reau/app/ui/SettingsScreen.kt b/app/src/main/java/com/reau/app/ui/SettingsScreen.kt
+index e2b4ca0f..688e1ba8 100644
+--- a/app/src/main/java/com/reau/app/ui/SettingsScreen.kt
++++ b/app/src/main/java/com/reau/app/ui/SettingsScreen.kt
+@@ -95,6 +95,7 @@ fun SettingsScreen(
+                     }
+                     if (simple) {
+                         CleoSettings(settings, change)
++                        QuickCallsGroup()
+                         OwnMapGroup()
+                         CleoAdvanced {
+                             MapViewGroup(settings, change)
+diff --git a/app/src/main/java/com/reau/app/video/DashCompositor.kt b/app/src/main/java/com/reau/app/video/DashCompositor.kt
+index 4a67e750..3fdd8fd5 100644
+--- a/app/src/main/java/com/reau/app/video/DashCompositor.kt
++++ b/app/src/main/java/com/reau/app/video/DashCompositor.kt
+@@ -237,7 +237,7 @@ class DashCompositor(private val log: (String) -> Unit) {
+                         takeLook()
+                         com.reau.app.stream.InputLatency.pictureArrived()
+                         sourceFrames.incrementAndGet()
+-                        if (gl.hasOutput && com.reau.app.stream.InputBurst.fresh(SystemClock.uptimeMillis())) drawSoon()
++                        if (gl.hasOutput && !covered && com.reau.app.stream.InputBurst.fresh(SystemClock.uptimeMillis())) drawSoon()
+                         // No dash yet (no output, no ticks): the phone's preview follows Android Auto's own pictures.
+                         if (!gl.hasOutput && gl.hasPreview) drawPreview()
+                         // The web viewers' encoder follows Android Auto's own pictures, never the dash's clock.
+@@ -604,6 +604,7 @@ class DashCompositor(private val log: (String) -> Unit) {
+             gl.setPickerCard(null)
+             log("compositor: the app picker failed and is off: ${it.javaClass.simpleName}")
+         }
++        menuStep = true
+         redrawSoon()
+     }
+ 
+@@ -779,7 +780,7 @@ class DashCompositor(private val log: (String) -> Unit) {
+         override fun run() {
+             if (!gl.hasOutput) return
+             sinceLastFrameMs += tickSpanMs
+-            when (CompositorRules.tickAction(newImage, fpsTestRate > 0, sinceLastFrameMs, pace)) {
++            when (CompositorRules.tickAction(newImage && !covered, fpsTestRate > 0, sinceLastFrameMs, pace)) {
+                 TickAction.DRAW -> emitFrame(repeat = false)
+                 TickAction.REPEAT -> emitFrame(repeat = true)
+                 TickAction.WAIT -> Unit
+@@ -810,12 +811,21 @@ class DashCompositor(private val log: (String) -> Unit) {
+      * to a quarter of a second away: the dash's own maneuver ring changes the moment the dash gets its card, and this one rides on the video.
+      */
+     private fun redrawSoon() {
+-        if (!gl.hasOutput || burstPending || fpsTestRate > 0) return
++        if (!gl.hasOutput || burstPending && !menuStep || fpsTestRate > 0) return
++        handler.removeCallbacks(ringDraw)
+         burstPending = true
+-        val gapMs = maxOf(CompositorMath.RING_REDRAW_GAP_MS, frameGapFloorMs)
++        val gapMs = redrawGapMs()
+         handler.postDelayed(ringDraw, CompositorMath.redrawWaitMs(lastFrameAtMs, SystemClock.uptimeMillis(), gapMs))
+     }
+ 
++    /** A step of the menu waits for its turn: it may come as close to the last frame as the quickest pace the dash takes, whatever the pace in force. */
++    private var menuStep = false
++
++    private fun redrawGapMs(): Long = maxOf(CompositorMath.RING_REDRAW_GAP_MS, if (menuStep) minOf(MENU_GAP_MS, frameGapFloorMs) else frameGapFloorMs)
++
++    /** Whether Cleo's own picture hides Android Auto's whole: then a new one of Android Auto's changes nothing on the glass and takes no frame from the menu or the map. */
++    private val covered: Boolean get() = ownPicture || ownScreen != null || pickerCard != null
++
+     /**
+      * A frame went out, so any draw off the tick still waiting for its turn (the ring's, the burst's) is moot: the frame has just drawn everything
+      * as it is now. Left standing it would come a moment after the tick that fell on the same instant, the same picture a second time, and each
+@@ -825,13 +835,14 @@ class DashCompositor(private val log: (String) -> Unit) {
+         handler.removeCallbacks(ringDraw)
+         handler.removeCallbacks(burstDraw)
+         burstPending = false
++        menuStep = false
+     }
+ 
+     private val ringDraw: Runnable = object : Runnable {
+         override fun run() {
+             burstPending = false
+             if (!gl.hasOutput) return
+-            if (waitedForGap(this, maxOf(CompositorMath.RING_REDRAW_GAP_MS, frameGapFloorMs))) return
++            if (waitedForGap(this, redrawGapMs())) return
+             drawOffTick(repeat = !newImage)
+         }
+     }
+@@ -1086,6 +1097,8 @@ class DashCompositor(private val log: (String) -> Unit) {
+     }
+ 
+     private companion object {
++        /** 6 frames a second, the most the dash takes (measured on the bike, 20/11/2026). */
++        const val MENU_GAP_MS = 167L
+         const val GL_WAIT_MS = 2_000L
+         const val WEB_IDLE_MS = 100L
+         const val NS_PER_MS = 1_000_000L
+diff --git a/app/src/main/java/com/reau/app/video/PickerCardInk.kt b/app/src/main/java/com/reau/app/video/PickerCardInk.kt
+index da6acb34..3cd56fb6 100644
+--- a/app/src/main/java/com/reau/app/video/PickerCardInk.kt
++++ b/app/src/main/java/com/reau/app/video/PickerCardInk.kt
+@@ -10,6 +10,7 @@ import androidx.core.graphics.withRotation
+ import androidx.core.graphics.withTranslation
+ import com.reau.app.dash.PickerCard
+ import com.reau.app.dash.PickerEntry
++import kotlin.math.abs
+ 
+ /**
+  * Where everything of the menu goes, over the whole frame of the round glass: the destinations on an arc that follows its edge, the marked one big at the top, its name in the
+@@ -24,6 +25,8 @@ object PickerCardLayout {
+     /** The arc of the destinations and the degrees from one to the next. */
+     const val ARC_R = 204f
+     const val STEP = 26
++    /** The most that are drawn to each side of the marked one; more of them come up as the mark moves. */
++    const val SIDE_MOST = 3
+     const val BIG_R = 40f
+     const val SMALL_R = 22f
+     const val NAME_BASELINE = 178f
+@@ -65,8 +68,10 @@ object PickerCardInk {
+         canvas.drawArc(RectF(x - r, PickerCardLayout.CENTER_Y - r, x + r, PickerCardLayout.CENTER_Y + r), -174f, 168f, false, line)
+         for ((index, slot) in PickerCardLayout.slots(card.marked, card.entries.size)) {
+             val (cx, cy) = PickerCardLayout.at(slot)
+-            if (slot == 0) disk(canvas, card.entries[index], cx, cy, PickerCardLayout.BIG_R, inks.accent, inks.ground)
+-            else disk(canvas, card.entries[index], cx, cy, PickerCardLayout.SMALL_R, inks.cell, inks.words)
++            if (abs(slot) > PickerCardLayout.SIDE_MOST) continue
++            val letter = card.letters.getOrElse(index) { "" }
++            if (slot == 0) disk(canvas, card.entries[index], letter, cx, cy, PickerCardLayout.BIG_R, inks.accent, inks.ground)
++            else disk(canvas, card.entries[index], letter, cx, cy, PickerCardLayout.SMALL_R, inks.cell, inks.words)
+         }
+         canvas.drawPath(shape(x to 105f, x + 9f to 117f, x - 9f to 117f), fill(inks.accent))
+         val words = fill(inks.words).apply {
+@@ -84,8 +89,16 @@ object PickerCardInk {
+         return bitmap
+     }
+ 
+-    private fun disk(canvas: Canvas, entry: PickerEntry, x: Float, y: Float, r: Float, plate: Int, ink: Int) {
++    private fun disk(canvas: Canvas, entry: PickerEntry, letter: String, x: Float, y: Float, r: Float, plate: Int, ink: Int) {
+         canvas.drawCircle(x, y, r, fill(plate))
++        if (letter.isNotEmpty()) {
++            val words = fill(ink).apply {
++                typeface = DashLetters.bold()
++                textAlign = Paint.Align.CENTER
++                textSize = r * 1.2f
++            }
++            return canvas.drawText(letter, x, y + r * 0.42f, words)
++        }
+         val side = r * 1.15f
+         canvas.withTranslation(x - side / 2, y - side / 2) {
+             scale(side / GRID, side / GRID)
+diff --git a/app/src/main/res/values-es/strings_cleo.xml b/app/src/main/res/values-es/strings_cleo.xml
+index 5387be0b..ef7a3c4e 100644
+--- a/app/src/main/res/values-es/strings_cleo.xml
++++ b/app/src/main/res/values-es/strings_cleo.xml
+@@ -75,7 +75,7 @@
+     <string name="map_go_back">Vuelve a la ruta</string>
+     <string name="map_wait_gps">Esperando el GPS</string>
+     <string name="map_arrived">Has llegado a tu destino</string>
+-    <string name="map_no_position">No sé dónde estás. Enciende la ubicación del celular.</string>
++    <string name="map_no_position">Buscando tu ubicación. Si tarda, sal a un sitio abierto.</string>
+     <string name="map_no_network">No hay conexión. Conéctate e intenta otra vez.</string>
+     <string name="map_no_way_long">No encontré una ruta hasta ese lugar.</string>
+     <string name="map_no_place">No encontré el lugar que compartiste.</string>
+@@ -115,4 +115,26 @@
+     <string name="cleo_support">Apoya a Cleo</string>
+     <string name="cleo_support_sub">La app es gratis. Si te sirve, puedes donar</string>
+     <string name="cleo_support_none">No se pudo abrir el navegador</string>
++    <string name="map_no_permission">Cleo no tiene permiso para ver tu ubicación. Elige «Mientras se usa la app» y «Precisa».</string>
++    <string name="map_location_off">La ubicación del celular está apagada.</string>
++    <string name="map_allow">Dar permiso</string>
++    <string name="map_turn_on">Encender ubicación</string>
++    <string name="map_find_offline">No hay internet para buscar. Enciende los datos móviles y vuelve a intentar.</string>
++    <string name="map_dash_coming">Bajando el mapa</string>
++    <string name="map_dash_no_network">Sin internet: no hay mapa</string>
++    <string name="map_dash_no_answer">El mapa no responde</string>
++    <string name="map_dash_no_place">Falta la ubicación</string>
++    <string name="calls_group">Llamar desde la moto</string>
++    <string name="calls_add">Agregar persona</string>
++    <string name="calls_add_sub">Sale en el tablero, en el menú, en Llamadas. Hasta 8</string>
++    <string name="calls_allow">Permitir llamadas</string>
++    <string name="calls_allow_sub">Sin este permiso, el tablero no puede marcar</string>
++    <string name="calls_all">Todos</string>
++    <string name="calls_hint">Abajo o centro: llamar</string>
++    <string name="calls_calling">Llamando…</string>
++    <string name="calls_denied">Falta el permiso, en Ajustes</string>
++    <string name="perm_call_title">Hacer llamadas</string>
++    <string name="perm_call_why">Llama desde el joystick a las personas que elegiste en Ajustes, Llamar desde la moto. No lee tus contactos.</string>
++    <string name="map_way_by">Por %1$s</string>
++    <string name="map_way_number">Opción %1$d</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings_cleo.xml b/app/src/main/res/values/strings_cleo.xml
+index d524ad63..54e8fa63 100644
+--- a/app/src/main/res/values/strings_cleo.xml
++++ b/app/src/main/res/values/strings_cleo.xml
+@@ -76,7 +76,7 @@
+     <string name="map_go_back">Go back to the route</string>
+     <string name="map_wait_gps">Waiting for the GPS</string>
+     <string name="map_arrived">You have arrived</string>
+-    <string name="map_no_position">Your position is not known. Turn on the phone’s location.</string>
++    <string name="map_no_position">Looking for your position. If it takes long, go out into the open.</string>
+     <string name="map_no_network">No connection. Connect and try again.</string>
+     <string name="map_no_way_long">No route to that place was found.</string>
+     <string name="map_no_place">The place you shared was not found.</string>
+@@ -116,4 +116,26 @@
+     <string name="cleo_support">Support Cleo</string>
+     <string name="cleo_support_sub">The app is free. If it is useful to you, you can give something</string>
+     <string name="cleo_support_none">The browser could not be opened</string>
++    <string name="map_no_permission">Cleo is not allowed to see your location. Choose “While using the app” and “Precise”.</string>
++    <string name="map_location_off">The phone’s location is off.</string>
++    <string name="map_allow">Allow</string>
++    <string name="map_turn_on">Turn location on</string>
++    <string name="map_find_offline">There is no internet to search with. Turn mobile data on and try again.</string>
++    <string name="map_dash_coming">Getting the map</string>
++    <string name="map_dash_no_network">No internet: no map</string>
++    <string name="map_dash_no_answer">The map does not answer</string>
++    <string name="map_dash_no_place">Location is missing</string>
++    <string name="calls_group">Call from the motorcycle</string>
++    <string name="calls_add">Add a person</string>
++    <string name="calls_add_sub">Shown on the dash, in the menu, under Calls. Up to 8</string>
++    <string name="calls_allow">Allow calls</string>
++    <string name="calls_allow_sub">Without it the dash cannot dial</string>
++    <string name="calls_all">Everyone</string>
++    <string name="calls_hint">Down or centre: call</string>
++    <string name="calls_calling">Calling…</string>
++    <string name="calls_denied">Not allowed: see Settings</string>
++    <string name="perm_call_title">Make calls</string>
++    <string name="perm_call_why">Calls from the joystick the people you chose in Settings, Call from the motorcycle. It does not read your contacts.</string>
++    <string name="map_way_by">By %1$s</string>
++    <string name="map_way_number">Option %1$d</string>
+ </resources>
+diff --git a/app/src/test/java/com/reau/app/dash/AppGridKeysTest.kt b/app/src/test/java/com/reau/app/dash/AppGridKeysTest.kt
+index aa357b08..67f99399 100644
+--- a/app/src/test/java/com/reau/app/dash/AppGridKeysTest.kt
++++ b/app/src/test/java/com/reau/app/dash/AppGridKeysTest.kt
+@@ -49,6 +49,17 @@ class AppGridKeysTest {
+         assertNull(press(Control.RIGHT, 5_000 + AppGridKeys.GRID_MS, AaScreen.NAV))
+     }
+ 
++    @Test fun `in the phone opened from the menu the names are chosen in both modes, whatever the picture says`() {
++        keys.phoneOpened(1_000)
++        assertEquals(listOf(AaCommand.Scroll(1)), press(Control.RIGHT, 2_000, AaScreen.NAV, Mode.MEDIA))
++        assertEquals(emptyList<AaCommand>(), press(Control.CENTER, 2_100, AaScreen.NAV, Mode.MEDIA))
++        assertEquals(listOf(enter), press(Control.CENTER, 3_000, AaScreen.APPS, Mode.MEDIA))
++        assertEquals(listOf(AaCommand.Scroll(-1)), press(Control.LEFT, 4_000, AaScreen.UNKNOWN))
++        assertNull(press(Control.DOWN, 5_000, AaScreen.APPS, Mode.MEDIA))
++        keys.gridLeft()
++        assertNull(press(Control.RIGHT, 6_000, AaScreen.APPS, Mode.MEDIA))
++    }
++
+     @Test fun `a centre that comes with a side opens nothing and a bounce counts once`() {
+         press(Control.RIGHT, 1_000)
+         assertEquals(emptyList<AaCommand>(), press(Control.CENTER, 1_100))
+diff --git a/app/src/test/java/com/reau/app/dash/AppPickerTest.kt b/app/src/test/java/com/reau/app/dash/AppPickerTest.kt
+index 7d0bfad6..d3ac477d 100644
+--- a/app/src/test/java/com/reau/app/dash/AppPickerTest.kt
++++ b/app/src/test/java/com/reau/app/dash/AppPickerTest.kt
+@@ -93,4 +93,35 @@ class AppPickerTest {
+         assertEquals("MAP-MUSIC-CALLS-ALL", PickerEntry.encode(all.reversed()))
+         assertEquals(emptyList<PickerEntry>(), PickerEntry.decode(PickerEntry.encode(emptyList())))
+     }
++
++    @Test fun `the call list goes round, calls only on a centre of its own and never by the press that opened it`() {
++        val list = PeoplePicker()
++        assertNull(list.press(Control.CENTER, 0))
++        assertEquals(PeoplePicker.Step.Show(0), list.open(3, 1_000))
++        assertEquals(PeoplePicker.Step.Ignore, list.press(Control.CENTER, 1_200))
++        assertNull(list.due(1_600))
++        assertEquals(PeoplePicker.Step.Show(1), list.press(Control.RIGHT, 2_000))
++        assertEquals(PeoplePicker.Step.Ignore, list.press(Control.CENTER, 2_100))
++        assertEquals(PeoplePicker.Step.Show(0), list.press(Control.LEFT, 3_000))
++        assertEquals(PeoplePicker.Step.Show(2), list.press(Control.LEFT, 4_000))
++        assertEquals(PeoplePicker.Step.Wait, list.press(Control.CENTER, 5_000))
++        assertEquals(PeoplePicker.Step.Show(0), list.press(Control.RIGHT, 5_100))
++        assertNull(list.due(5_400))
++        assertEquals(PeoplePicker.Step.Wait, list.press(Control.DOWN, 6_000))
++        assertEquals(PeoplePicker.Step.Pick(0), list.due(6_300))
++        assertNull(list.press(Control.RIGHT, 6_400))
++        list.open(3, 10_000)
++        assertEquals(PeoplePicker.Step.Close, list.press(null, 11_000))
++        list.open(3, 20_000)
++        assertNull(list.press(Control.CENTER, 20_000 + PeoplePicker.SHOW_MS))
++    }
++
++    @Test fun `a person is kept in one line, once by number, and eight at most`() {
++        val ana = Person("Ana María", "+57 300 123 4567")
++        assertEquals(Person("Ana María", "+573001234567"), Person.read(ana.keep()))
++        assertEquals("A", ana.initial)
++        assertNull(Person.read("nothing"))
++        assertEquals(listOf(Person("Mamá", "300 1234567")), Person.add(listOf(ana), Person("Mamá", "300 1234567")))
++        assertEquals(Person.MOST, (0..20).fold(emptyList<Person>()) { all, i -> Person.add(all, Person("P$i", "31000000$i".padEnd(11, '0'))) }.size)
++    }
+ }
+diff --git a/app/src/test/java/com/reau/app/rides/OwnMapTest.kt b/app/src/test/java/com/reau/app/rides/OwnMapTest.kt
+index d5592e89..55abbc60 100644
+--- a/app/src/test/java/com/reau/app/rides/OwnMapTest.kt
++++ b/app/src/test/java/com/reau/app/rides/OwnMapTest.kt
+@@ -4,6 +4,7 @@ import com.reau.app.dash.TurnShape
+ import com.reau.app.maps.AreaKind
+ import com.reau.app.maps.Geo
+ import com.reau.app.maps.Guide
++import com.reau.app.maps.Json
+ import com.reau.app.maps.MapPlace
+ import com.reau.app.maps.MapTile
+ import com.reau.app.maps.MapView
+@@ -12,6 +13,7 @@ import com.reau.app.maps.Progress
+ import com.reau.app.maps.Prompts
+ import com.reau.app.maps.RoadKind
+ import com.reau.app.maps.Route
++import com.reau.app.maps.RouteAsk
+ import com.reau.app.maps.RouteCards
+ import com.reau.app.maps.RouteStep
+ import com.reau.app.maps.SharedPlace
+@@ -19,13 +21,17 @@ import com.reau.app.maps.Spot
+ import com.reau.app.maps.TileKey
+ import com.reau.app.maps.Tiles
+ import com.reau.app.maps.VectorTile
++import com.reau.app.maps.items
++import com.reau.app.maps.number
++import com.reau.app.maps.part
++import com.reau.app.maps.words
++import java.io.ByteArrayOutputStream
++import java.net.URLDecoder
+ import org.junit.Assert.assertEquals
+ import org.junit.Assert.assertFalse
+ import org.junit.Assert.assertNull
+ import org.junit.Assert.assertTrue
+ import org.junit.Test
+-import java.io.ByteArrayOutputStream
+-import java.net.URLDecoder
+ 
+ /** Cleo's own map: a real way through Medellín as Valhalla answered it on 30/12/2026, ridden from end to end, and the reading of the map, the search and the shared links. */
+ class OwnMapTest {
+@@ -220,6 +226,39 @@ class OwnMapTest {
+         assertEquals(emptyList<MapPlace>(), PhotonAnswer.parse("oops"))
+     }
+ 
++    @Test fun `of several answers each way comes once and is known by a road of its own`() {
++        val trip = ANSWER.removePrefix("{\"trip\":").removeSuffix("}")
++        assertEquals(1, Route.all("{\"trip\":$trip,\"alternates\":[{\"trip\":$trip}]}").size)
++        assertEquals(1, Route.all(ANSWER + "\n" + ANSWER).size)
++        assertTrue(Route.all("<html>busy</html>").isEmpty())
++        fun way(east: Double, vararg roads: String): Route {
++            val points = (0..roads.size).map { Spot(6.2 + it * 0.05, -75.5 + if (it in 1 until roads.size) east else 0.0) }
++            val metres = Route(points, emptyList(), 0.0).along
++            return Route(points, roads.mapIndexed { i, r -> RouteStep(8, "", r, 0, i, metres[i], 0.0) } + RouteStep(4, "", "", 0, roads.size, metres.last(), 0.0), 60.0)
++        }
++        val ways = listOf(way(0.0, "Calle 10", "Autopista", "Autopista", "Regional"), way(0.05, "Calle 10", "Las Palmas", "Las Palmas", "Regional"))
++        assertEquals(listOf("Autopista", "Las Palmas"), Route.vias(ways))
++        assertTrue(ways[1].likest(ways) === ways[1])
++        assertTrue(ways[0].likest(ways) === ways[0])
++        assertEquals(listOf("Calle 1"), Route.vias(listOf(way(0.0, "Calle 1"))))
++    }
++
++    @Test fun `the way is asked for as a motorcycle and is good JSON`() {
++        val asked = RouteAsk(motorcycle = true, paved = true).words(Spot(6.15, -75.37), 340.0, Spot(6.25, -75.57), "es-ES")
++        val read = Json.read(asked)
++        assertEquals("motorcycle", read.part("costing").words())
++        assertEquals(true, read.part("costing_options").part("motorcycle").part("exclude_unpaved"))
++        assertEquals(1.0, read.part("costing_options").part("motorcycle").part("use_tolls").number()!!, 0.0)
++        val calm = Json.read(RouteAsk(motorcycle = true, paved = false, calm = true, others = 2).words(Spot(6.15, -75.37), null, Spot(6.25, -75.57), "es-ES"))
++        assertEquals(0.0, calm.part("costing_options").part("motorcycle").part("use_highways").number()!!, 0.0)
++        assertEquals(2.0, calm.part("alternates").number()!!, 0.0)
++        assertEquals(340.0, read.part("locations").items()[0].part("heading").number()!!, 0.0)
++        assertEquals(-75.57, read.part("locations").items()[1].part("lon").number()!!, 1e-9)
++        val car = Json.read(RouteAsk(motorcycle = false, paved = false).words(Spot(6.15, -75.37), null, Spot(6.25, -75.57), "es-ES"))
++        assertEquals("auto", car.part("costing").words())
++        assertNull(car.part("locations").items()[0].part("heading"))
++    }
++
+     private companion object {
+         /** type, point, seconds, street, sentence */
+         val TURNS = """1|0|13.298|Transversal 42|Conduzca hacia el noroeste por Transversal 42.

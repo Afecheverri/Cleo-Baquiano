@@ -16,6 +16,8 @@ Creada por **Afecheverri**. Es una versión modificada y no oficial de [REau](ht
 2. En **Mapa**, elige **Propio**, **Waze** o **Maps**.
 3. Con el mapa propio, toca **¿A dónde vas?** y escribe el lugar. También puedes tocar **Compartir** en Google Maps o Waze y elegir **Cleo**.
 
+Si hay varios caminos, Cleo te muestra hasta tres y eliges por cuál ir. La ruta se calcula para moto.
+
 En la moto, pulsa el **centro** del joystick una vez para despertarlo:
 
 | Joystick | Qué hace |
@@ -29,7 +31,12 @@ En la moto, pulsa el **centro** del joystick una vez para despertarlo:
 
 - La ruta que buscas guarda su mapa en el celular. Espera a que diga **Mapa guardado** antes de salir.
 - En **Ajustes > Mapa propio** puedes guardar 30 km a la redonda.
+- Con el mapa propio elegido, Cleo también guarda sola las calles cercanas.
 - Buscar un lugar o calcular una ruta nueva sí necesita conexión.
+
+## Llamar desde la moto
+
+En **Ajustes > Llamar desde la moto**, agrega hasta 8 personas. En la moto: abajo, **Llamadas**, y eliges con el joystick. Cleo no lee tus contactos: solo guarda a quienes escoges.
 
 ## Mensajes
 
