@@ -1,14 +1,17 @@
 name: Compilar Cleo
 
-# App aparte: se instala junto a Baquiano 1.0 y no toca sus archivos ni sus versiones publicadas.
+# Arma la app desde el codigo de REau y los cambios de este repositorio, la firma y la publica.
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: ["cleo*.patch"]
 
 permissions:
   contents: write
-  actions: read
+
+concurrency:
+  group: compilar-cleo
 
 jobs:
   apk:
@@ -16,11 +19,30 @@ jobs:
     timeout-minutes: 60
     env:
       REAU_COMMIT: 07ddd0a6cd479ca576e060392c1b4780ee838389
+      # La huella publica de la clave de siempre: con otra clave la app no se podria actualizar.
+      HUELLA: a34f826f571d33a91b095941d61257417d4f426a163b0c5ca97eba7323149a0b
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           path: receta
           persist-credentials: false
+
+      # Va de primero: si la clave no esta, se sabe en segundos y no al final.
+      - name: Preparar la firma
+        env:
+          FIRMA_B64: ${{ secrets.FIRMA_B64 }}
+        run: |
+          if [ -z "$FIRMA_B64" ]; then echo "::error::Falta el secreto FIRMA_B64 (Settings, Secrets and variables, Actions)."; exit 1; fi
+          mkdir -p "$HOME/.android"
+          printf '%s' "$FIRMA_B64" | tr -d '[:space:]' | base64 -d > "$HOME/.android/debug.keystore" || { echo "::error::El secreto FIRMA_B64 no esta completo."; exit 1; }
+          huella=$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | sed -n 's/.*SHA256: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')
+          if [ "$huella" != "$HUELLA" ]; then echo "::error::FIRMA_B64 no es la clave de siempre."; exit 1; fi
+          {
+            echo "REAU_KEYSTORE=$HOME/.android/debug.keystore"
+            echo "REAU_KEY_ALIAS=androiddebugkey"
+            echo "REAU_KEYSTORE_PASSWORD=android"
+            echo "REAU_KEY_PASSWORD=android"
+          } >> "$GITHUB_ENV"
 
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
         with:
@@ -41,30 +63,14 @@ jobs:
           sed -i -E '/Encender (el|Baquiano|ahora|de)/!s/Encender/Conectar/g' app/src/main/res/values-es/strings.xml app/src/main/res/values-es/strings_grr450.xml
           bash scripts/dev/gradle_rede_ci.sh
 
-      # La misma clave de firma que ya guarda este repositorio.
-      - name: Preparar la firma
+      - name: Mirar que la version sea nueva
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          mkdir -p "$HOME/.android" clave
-          rm -f "$HOME/.android/debug.keystore"
-          antes=$(gh api "repos/$GH_REPO/actions/artifacts?name=clave-de-firma" --jq '[.artifacts[] | select(.expired == false) | .workflow_run.id][0] // empty')
-          if [ -z "$antes" ]; then echo "::error::No encuentro la clave de firma guardada."; exit 1; fi
-          gh run download "$antes" --name clave-de-firma --dir clave
-          base64 -d < clave/FIRMA_B64.txt > "$HOME/.android/debug.keystore"
-          base64 -w0 "$HOME/.android/debug.keystore" > FIRMA_B64.txt
-          # La clave se le indica a Gradle por su ruta: si la buscara el solo, podria crear otra y la app no se podria actualizar.
-          huella=$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | sed -n 's/.*SHA256: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')
-          if [ -z "$huella" ]; then echo "::error::La clave guardada no se puede leer."; exit 1; fi
-          echo "Huella de la clave: $huella"
-          {
-            echo "HUELLA=$huella"
-            echo "REAU_KEYSTORE=$HOME/.android/debug.keystore"
-            echo "REAU_KEY_ALIAS=androiddebugkey"
-            echo "REAU_KEYSTORE_PASSWORD=android"
-            echo "REAU_KEY_PASSWORD=android"
-          } >> "$GITHUB_ENV"
+          version=$(grep -oP 'versionName = "\K[0-9.]+' reau/app/build.gradle.kts | head -1)
+          if gh release view "v$version" > /dev/null 2>&1; then echo "::error::La version $version ya esta publicada."; exit 1; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Pruebas de lo que se agrego
         working-directory: reau
@@ -86,22 +92,18 @@ jobs:
         run: |
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$tools/apksigner" verify --print-certs Cleo-Baquiano.apk | tee certificado.txt
-          grep -q "SHA-256 digest: $HUELLA" certificado.txt || { echo "::error::La app no quedo firmada con la clave guardada."; exit 1; }
+          grep -q "SHA-256 digest: $HUELLA" certificado.txt || { echo "::error::La app no quedo firmada con la clave de siempre."; exit 1; }
           "$tools/aapt2" dump badging Cleo-Baquiano.apk | grep "^package"
           "$tools/aapt2" dump badging Cleo-Baquiano.apk | grep -q "name='app.cleo.baquiano'"
 
-      # Solo en un repositorio privado: quien tenga esta clave puede firmar una actualizacion de tu app.
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: ${{ github.event.repository.private }}
-        with:
-          name: clave-de-firma
-          path: FIRMA_B64.txt
-          retention-days: 90
-
+      # El codigo ya armado va con cada version, como pide la licencia AGPL-3.0.
       - name: Publicar
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "cleo-$GITHUB_RUN_ID" Cleo-Baquiano.apk --latest --title "Cleo - Baquiano $(grep -oP 'versionName = "\K[0-9.]+' reau/app/build.gradle.kts | head -1) (firma fija)" --target "$GITHUB_SHA" \
-            --notes "Toca Cleo-Baquiano.apk, aqui abajo en Assets, para descargarlo. SHA-256: $(sha256sum Cleo-Baquiano.apk | cut -d' ' -f1)"
+          git -C reau add -A
+          git -C reau -c user.name=cleo -c user.email=cleo@localhost commit -qm "Cleo Baquiano $VERSION"
+          git -C reau archive --format=zip --prefix="Cleo-Baquiano-$VERSION/" -o "$PWD/Codigo-fuente.zip" HEAD
+          gh release create "v$VERSION" Cleo-Baquiano.apk Codigo-fuente.zip --latest --title "Cleo Baquiano $VERSION" --target "$GITHUB_SHA" \
+            --notes "Toca **Cleo-Baquiano.apk**, aqui abajo en Assets, para descargarla. SHA-256: $(sha256sum Cleo-Baquiano.apk | cut -d' ' -f1)"
