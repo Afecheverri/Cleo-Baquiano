@@ -1,11 +1,11 @@
 name: Compilar Cleo
 
-# Arma la app desde el codigo de REau y los cambios de este repositorio, la firma y la publica.
+# Arma la app desde el codigo de REau y los cambios de cleo.patch, la firma y la publica.
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["cleo*.patch"]
+    paths: ["cleo.patch"]
 
 permissions:
   contents: write
@@ -51,14 +51,11 @@ jobs:
 
       - name: Descargar REau en la version exacta y aplicar los cambios
         run: |
-          sha256sum receta/*.patch
+          sha256sum receta/cleo.patch
           git clone https://github.com/Murkiriel/reau.git reau
           cd reau
           git checkout --detach "$REAU_COMMIT"
-          git apply ../receta/baquiano.patch
-          git apply ../receta/baquiano-2.patch
           git apply ../receta/cleo.patch
-          for p in $(cd ../receta && ls cleo-*.patch | sort -V); do git apply ../receta/$p; done
           # El boton se llama Conectar: los textos de ayuda en espanol dicen lo mismo.
           sed -i -E '/Encender (el|Baquiano|ahora|de)/!s/Encender/Conectar/g' app/src/main/res/values-es/strings.xml app/src/main/res/values-es/strings_grr450.xml
           bash scripts/dev/gradle_rede_ci.sh
@@ -69,10 +66,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           version=$(grep -oP 'versionName = "\K[0-9.]+' reau/app/build.gradle.kts | head -1)
-          if gh release view "v$version" > /dev/null 2>&1; then echo "::error::La version $version ya esta publicada."; exit 1; fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "::notice::La version $version ya esta publicada: no hay nada que hacer."
+          else
+            echo "VERSION=$version" >> "$GITHUB_ENV"
+          fi
 
       - name: Pruebas de lo que se agrego
+        if: env.VERSION != ''
         working-directory: reau
         run: |
           python3 -B scripts/dev/gradle_retry.py ./gradlew --console=plain --max-workers=2 :app:testDebugUnitTest \
@@ -83,12 +84,14 @@ jobs:
             --tests 'com.reau.app.settings.MapSizeTest' --tests 'com.reau.app.ui.SettingsByPanelTest' --tests 'com.reau.app.ui.components.BrandTitleTest' --tests 'com.reau.app.dash.TurnCardsTest' --tests 'com.reau.app.cameras.*' --tests 'com.reau.app.rides.*'
 
       - name: Compilar el APK
+        if: env.VERSION != ''
         working-directory: reau
         run: |
           python3 -B scripts/dev/gradle_retry.py ./gradlew --console=plain --max-workers=2 :app:assembleRelease
           cp app/build/outputs/apk/release/*.apk ../Cleo-Baquiano.apk
 
       - name: Revisar el APK
+        if: env.VERSION != ''
         run: |
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$tools/apksigner" verify --print-certs Cleo-Baquiano.apk | tee certificado.txt
@@ -98,6 +101,7 @@ jobs:
 
       # El codigo ya armado va con cada version, como pide la licencia AGPL-3.0.
       - name: Publicar
+        if: env.VERSION != ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
