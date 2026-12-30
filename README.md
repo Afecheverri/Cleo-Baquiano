@@ -67,4 +67,4 @@ Cleo es gratis. Si te sirve, puedes [hacer una donación](DONAR.md).
 
 El código completo de cada versión está en **Releases**, en **Codigo-fuente.zip**.
 
-Aquí la app se arma aplicando en orden `baquiano.patch`, `baquiano-2.patch` y los `cleo*.patch` sobre REau. Cada `cleo-N.patch` nuevo compila y publica una versión. Para hacer la tuya, usa otro nombre y tu propia clave de firma, en el secreto `FIRMA_B64`.
+Aquí todos los cambios sobre REau están en un solo archivo, `cleo.patch`. Cada vez que se sube con un número de versión nuevo, la app se compila y se publica sola. Para hacer la tuya, usa otro nombre y tu propia clave de firma, en el secreto `FIRMA_B64`.
