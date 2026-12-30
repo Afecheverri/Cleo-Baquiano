@@ -1,0 +1,1682 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index e547a9c3..f664c2e8 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -23,7 +23,7 @@ plugins {
+ // installed blocked every release signed with the same key. Debug builds of one version share the code (Android reinstalls over an equal
+ // versionCode; the time stamp of the build stays in the versionName).
+ val appVersionName = "0.5.0"
+-val releaseVersionCode = 1_020_000
++val releaseVersionCode = 1_030_000
+ val buildTimestamp: String = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yy.MM.dd-HH.mm"))
+ val debugVersionCode = releaseVersionCode + 99
+ // The commit the APK was built from, for the ride log header; "?" outside a git checkout (so a check of the published APK needs a clone with
+@@ -84,7 +84,7 @@ android {
+         minSdk = 29
+         targetSdk = 36
+         versionCode = releaseVersionCode
+-        versionName = "1.2"
++        versionName = "1.3"
+         buildConfigField("String", "GIT_COMMIT", "\"$buildGitCommit\"")
+         buildConfigField("long", "GIT_COMMIT_TIME_MS", "${buildGitCommitTimeMs}L")
+ 
+diff --git a/app/src/main/java/com/reau/app/cameras/CameraKeeper.kt b/app/src/main/java/com/reau/app/cameras/CameraKeeper.kt
+new file mode 100644
+index 00000000..3f253e95
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/cameras/CameraKeeper.kt
+@@ -0,0 +1,92 @@
++package com.reau.app.cameras
++
++import android.content.Context
++import android.net.ConnectivityManager
++import android.net.Network
++import android.net.NetworkCapabilities
++import com.reau.app.data.RideDiagnostics
++import com.reau.app.util.CappedRead
++import java.io.File
++import java.io.IOException
++import java.net.HttpURLConnection
++import java.net.URL
++import java.net.URLEncoder
++
++/**
++ * The speed cameras around the motorcycle, from OpenStreetMap (© its contributors, ODbL) through the Overpass server. A square of some 55 km is asked for at a time and kept on the
++ * phone for [KEEP_MS], so a ride asks once or twice, and what was kept serves with no network. Every call here waits for the disk or the network: never on the main thread.
++ */
++internal class CameraKeeper(context: Context) {
++    private val app = context.applicationContext
++    private val folder = File(app.filesDir, "cameras")
++    private var square: SpeedCameras.Square? = null
++    private var cameras: List<SpeedCamera> = emptyList()
++    private var fresh = false
++    private var triedAtMs = Long.MIN_VALUE / 2
++
++    /** The cameras of the square of ([lat], [lng]), as far as they are known now. [nowMs] only goes forward; the age of what is kept is the clock's. */
++    fun around(lat: Double, lng: Double, nowMs: Long): List<SpeedCamera> {
++        val here = SpeedCameras.square(lat, lng)
++        if (here != square) {
++            square = here
++            val file = File(folder, here.key)
++            cameras = runCatching { SpeedCameras.parse(file.readText()) }.getOrDefault(emptyList())
++            fresh = file.exists() && System.currentTimeMillis() - file.lastModified() in 0 until KEEP_MS
++        }
++        if (!fresh && nowMs - triedAtMs >= RETRY_MS) {
++            triedAtMs = nowMs
++            fetch(here)
++        }
++        return cameras
++    }
++
++    private fun fetch(here: SpeedCameras.Square) {
++        val answer = networks().firstNotNullOfOrNull { network -> runCatching { get(network, here) }.getOrNull() }
++        if (answer == null) {
++            RideDiagnostics.log("cameras", "not fetched; ${cameras.size} kept from before")
++            return
++        }
++        cameras = SpeedCameras.parse(answer)
++        fresh = true
++        runCatching {
++            folder.mkdirs()
++            File(folder, here.key).writeText(answer)
++        }
++        RideDiagnostics.log("cameras", "${cameras.size} in this part of the map")
++    }
++
++    /** The networks that reach the internet, the system's own first; never the dash's Wi-Fi, which has none. */
++    @Suppress("DEPRECATION") // allNetworks: the callbacks that replace it do not answer a one-off question
++    private fun networks(): List<Network> {
++        val manager = app.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
++        val good = manager.allNetworks.filter { manager.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true }
++        val active = manager.activeNetwork
++        return good.sortedByDescending { it == active }
++    }
++
++    private fun get(network: Network, here: SpeedCameras.Square): String {
++        val url = URL(SERVER + URLEncoder.encode(here.query(), "UTF-8"))
++        val connection = network.openConnection(url) as HttpURLConnection
++        connection.setRequestProperty("User-Agent", "Cleo-Baquiano (Android; personal use)")
++        connection.connectTimeout = CONNECT_MS
++        connection.readTimeout = READ_MS
++        return try {
++            if (connection.responseCode != HttpURLConnection.HTTP_OK) throw IOException("the server said ${connection.responseCode}")
++            val read = connection.inputStream.use { CappedRead.read(it, MOST_BYTES) }
++            val text = String(read.bytes, Charsets.UTF_8)
++            if (read.truncated || !SpeedCameras.looksRight(text)) throw IOException("not a list of cameras")
++            text
++        } finally {
++            connection.disconnect()
++        }
++    }
++
++    private companion object {
++        const val SERVER = "https://overpass-api.de/api/interpreter?data="
++        const val KEEP_MS = 14L * 24 * 3_600_000
++        const val RETRY_MS = 120_000L
++        const val CONNECT_MS = 10_000
++        const val READ_MS = 30_000
++        const val MOST_BYTES = 1_000_000
++    }
++}
+diff --git a/app/src/main/java/com/reau/app/cameras/SpeedCameras.kt b/app/src/main/java/com/reau/app/cameras/SpeedCameras.kt
+new file mode 100644
+index 00000000..cc46376c
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/cameras/SpeedCameras.kt
+@@ -0,0 +1,70 @@
++package com.reau.app.cameras
++
++import java.util.Locale
++import kotlin.math.PI
++import kotlin.math.abs
++import kotlin.math.atan2
++import kotlin.math.cos
++import kotlin.math.floor
++import kotlin.math.hypot
++
++/** A fixed speed camera of OpenStreetMap; [limit] in km/h, null when nobody wrote it. */
++data class SpeedCamera(val lat: Double, val lng: Double, val limit: Int?)
++
++/** The camera ahead and the metres to it, in a straight line. */
++data class CameraAhead(val camera: SpeedCamera, val metres: Int)
++
++/** Where the cameras come from and which one is ahead; no Android class here. */
++object SpeedCameras {
++    /** From here on it is told; a rider at 80 km/h has some twenty seconds. */
++    const val WARN_M = 500
++
++    /** Slower than this (m/s) the GPS does not know which way the motorcycle goes. */
++    const val MOVING = 2.5f
++
++    /** How far to the side of the road ahead a camera can be, in degrees; close by, a camera on the kerb is seen at a wider angle. */
++    private const val CONE = 25.0
++    private const val CONE_NEAR = 50.0
++    private const val NEAR_M = 80
++    private const val M_PER_DEGREE = 111_320.0
++    private const val MPH = 1.609
++    private const val SQUARE = 0.5
++    private const val MARGIN = 0.1
++
++    /** The square of the map that holds a place: half a degree, some 55 km. Only the square is asked for, never the place. */
++    data class Square(val south: Double, val west: Double) {
++        val key: String get() = String.format(Locale.US, "%.1f_%.1f", south, west)
++
++        fun query(): String = String.format(
++            Locale.US, "[out:csv(::lat,::lon,maxspeed;false;\";\")][timeout:25];node[\"highway\"=\"speed_camera\"](%.1f,%.1f,%.1f,%.1f);out;",
++            south - MARGIN, west - MARGIN, south + SQUARE + MARGIN, west + SQUARE + MARGIN,
++        )
++    }
++
++    fun square(lat: Double, lng: Double) = Square(floor(lat / SQUARE) * SQUARE, floor(lng / SQUARE) * SQUARE)
++
++    /** Whether [text] can be the server's answer to [Square.query]: an error comes as a page. */
++    fun looksRight(text: String): Boolean = '<' !in text
++
++    fun parse(text: String): List<SpeedCamera> = text.lineSequence().mapNotNull { line ->
++        val cells = line.split(';')
++        val lat = cells.getOrNull(0)?.trim()?.toDoubleOrNull() ?: return@mapNotNull null
++        val lng = cells.getOrNull(1)?.trim()?.toDoubleOrNull() ?: return@mapNotNull null
++        SpeedCamera(lat, lng, limit(cells.getOrNull(2).orEmpty()))
++    }.toList()
++
++    /** "60", "60 km/h" or "35 mph" in km/h. */
++    fun limit(text: String): Int? {
++        val number = text.trim().takeWhile { it.isDigit() }.toIntOrNull()?.takeIf { it in 5..150 } ?: return null
++        return if (text.contains("mph", ignoreCase = true)) (number * MPH).toInt() else number
++    }
++
++    /** The nearest of [cameras] in front of a motorcycle at [lat], [lng] going to [bearing], or null. */
++    fun ahead(lat: Double, lng: Double, bearing: Float, cameras: List<SpeedCamera>): CameraAhead? = cameras.mapNotNull { camera ->
++        val north = (camera.lat - lat) * M_PER_DEGREE
++        val east = (camera.lng - lng) * M_PER_DEGREE * cos(lat * PI / 180)
++        val metres = hypot(north, east)
++        val off = abs(((atan2(east, north) * 180 / PI - bearing) % 360 + 540) % 360 - 180)
++        CameraAhead(camera, metres.toInt()).takeIf { metres <= WARN_M && off <= if (metres < NEAR_M) CONE_NEAR else CONE }
++    }.minByOrNull { it.metres }
++}
+diff --git a/app/src/main/java/com/reau/app/dash/AppPicker.kt b/app/src/main/java/com/reau/app/dash/AppPicker.kt
+index 2cf39899..7aeef28d 100644
+--- a/app/src/main/java/com/reau/app/dash/AppPicker.kt
++++ b/app/src/main/java/com/reau/app/dash/AppPicker.kt
+@@ -3,14 +3,22 @@ package com.reau.app.dash
+ import com.reau.app.aa.JoystickBindings.Control
+ import com.reau.app.aa.ServiceDiscoveryResponse
+ 
++/** No key of Android Auto. */
++private const val OWN = -1
++
+ /** A destination of the app picker and Android Auto's key that opens it. Android Auto has no key for one app by its name: the map and the music open the one used last. */
+ enum class PickerEntry(val keycode: Int) {
+     MAP(ServiceDiscoveryResponse.KEY_NAVIGATION),
+     MUSIC(ServiceDiscoveryResponse.KEY_MEDIA),
+     CALLS(ServiceDiscoveryResponse.KEY_TEL),
+     ALL(ServiceDiscoveryResponse.KEY_HOME),
++    COMPASS(OWN),
++    CLOCK(OWN),
+     ;
+ 
++    /** Drawn by Cleo itself ([OwnScreens]): Android Auto is asked for nothing. */
++    val own: Boolean get() = keycode == OWN
++
+     companion object {
+         /** The entries of [text] ("MAP-MUSIC"), in this enum's order; what is not one is left out. */
+         fun decode(text: String): List<PickerEntry> = text.split('-').map { it.trim() }.let { names -> entries.filter { it.name in names } }
+diff --git a/app/src/main/java/com/reau/app/dash/DashSession.kt b/app/src/main/java/com/reau/app/dash/DashSession.kt
+index c12c151b..7fbfc318 100644
+--- a/app/src/main/java/com/reau/app/dash/DashSession.kt
++++ b/app/src/main/java/com/reau/app/dash/DashSession.kt
+@@ -362,7 +362,21 @@ class DashSession(
+     // what answers and ends the call ([callerName] is set while Android Auto says there is one). So does the dash's analog screen ([analogDash]).
+     private val ringOn: Boolean get() = !wallpaperMode && ringChosen
+     private val ringChosen: Boolean
+-        get() = callerName != null || maneuverCircleEnabled || ringByPress.shown || analogDash
++        get() = callerName != null || analogDash || (!turnOnVideo && (maneuverCircleEnabled || ringByPress.shown))
++
++    /**
++     * The next turn is on Cleo's own card at the top of the video ([com.reau.app.service.CleoDash]), so the dash's arrow stays hidden, but for a call and the analog screen. The dash
++     * then passes on its middle alone in its map mode; one press of it opens its media mode, where every side comes.
++     */
++    @Volatile var turnOnVideo = false
++
++    /** Whether the dash is in its map mode, as its last code said. */
++    val inMapMode: Boolean get() = panelMode.current == PanelModeWatch.Mode.MAP
++
++    /** The next turn for Cleo's own card, from the figures of the dash's arrow, and the metres to it; null with no route. */
++    internal fun turnCard(): Pair<TurnCard, Int>? = navNow?.let { n ->
++        TurnCards.of(n.maneuver, n.primaryDist, n.primaryUnit, n.road, decimalComma()) to DashCommands.navMeters(n.primaryDist, n.primaryUnit)
++    }
+ 
+     /**
+      * The dash shows its analog screen now (its `09 07`, measured in the dash's behaviour): the instruments and the maneuver ring alone, no video, so the ring is the only guide the rider
+diff --git a/app/src/main/java/com/reau/app/dash/OwnScreens.kt b/app/src/main/java/com/reau/app/dash/OwnScreens.kt
+new file mode 100644
+index 00000000..298981f9
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/dash/OwnScreens.kt
+@@ -0,0 +1,50 @@
++package com.reau.app.dash
++
++import com.reau.app.aa.JoystickBindings.Control
++import kotlin.math.roundToInt
++
++/** A screen that Cleo draws itself, over the whole of the dash's video. */
++sealed interface OwnScreen {
++    /** [heading] in degrees from the north, null until the motorcycle has moved; [altitude] in metres. */
++    data class Compass(val heading: Int?, val altitude: Int?) : OwnScreen
++    data class Clock(val time: String, val date: String) : OwnScreen
++}
++
++/** Which of Cleo's own screens is up, and what the joystick does there. Pure. */
++class OwnScreens {
++    @Volatile var up: PickerEntry? = null
++        private set
++
++    fun open(entry: PickerEntry) {
++        up = entry.takeIf { it.own }
++    }
++
++    fun close() {
++        up = null
++    }
++
++    /** One press with the menu closed: the centre, up and back go back to the map, the sides do nothing. False: not this screen's. */
++    fun press(control: Control?): Boolean {
++        if (up == null) return false
++        if (control != Control.LEFT && control != Control.RIGHT) close()
++        return true
++    }
++
++    /** A turn nearer than [NEAR_M] metres brings the map back by itself. */
++    fun turnIn(metres: Int?) {
++        if (metres != null && metres in 1..NEAR_M) close()
++    }
++
++    companion object {
++        const val NEAR_M = 300
++        private const val FULL = 360
++        private const val STEP = 5
++        private const val EIGHTH = 45f
++
++        /** The heading in steps of five degrees, so the needle does not tremble. */
++        fun heading(bearing: Float): Int = Math.floorMod((bearing / STEP).roundToInt() * STEP, FULL)
++
++        /** 0 is the north, 1 the north-east and so on, clockwise. */
++        fun point(heading: Int): Int = Math.floorMod((heading / EIGHTH).roundToInt(), 8)
++    }
++}
+diff --git a/app/src/main/java/com/reau/app/dash/TurnCards.kt b/app/src/main/java/com/reau/app/dash/TurnCards.kt
+new file mode 100644
+index 00000000..186ae50a
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/dash/TurnCards.kt
+@@ -0,0 +1,78 @@
++package com.reau.app.dash
++
++import com.reau.app.dash.nav.DashManeuverGlyphs
++import com.reau.app.dash.protocol.DashCommands
++import java.util.Locale
++
++/** What the arrow of the turn card looks like; [RIGHT] shapes are the left ones mirrored. */
++enum class TurnShape { STRAIGHT, SLIGHT, TURN, SHARP, UTURN, FORK, ROUNDABOUT, ARRIVE, FERRY, WAIT }
++
++/** The next turn, as Cleo's own card at the top of the dash's video says it. [exit] is the roundabout's, 0 for none. */
++data class TurnCard(val shape: TurnShape, val right: Boolean, val exit: Int, val distance: String, val road: String)
++
++/** The camera ahead: [distance] ready to read, [limit] in km/h or null when the map does not say it, [fast] over that limit. */
++data class CameraCard(val distance: String, val limit: Int?, val fast: Boolean)
++
++/** All that Cleo lays at the top of the dash's video. */
++data class TopCard(val turn: TurnCard?, val camera: CameraCard?, val hint: String?)
++
++/** The turn card's words and shape from the figures that the dash's own arrow would get; no Android class here. */
++object TurnCards {
++    private const val ROUND_FROM_M = 100
++    private const val TEN = 10
++    private const val CCW_LOW = 0x31
++    private const val CCW_HIGH = 0x46
++    private const val CW_LOW = 0x0A
++    private const val CW_HIGH = 0x50
++
++    private val LEFT = mapOf(
++        DashManeuverGlyphs.SLIGHT_LEFT to TurnShape.SLIGHT, DashManeuverGlyphs.TURN_LEFT to TurnShape.TURN, DashManeuverGlyphs.SHARP_LEFT to TurnShape.SHARP,
++        DashManeuverGlyphs.UTURN_LEFT to TurnShape.UTURN, DashManeuverGlyphs.FORK_LEFT to TurnShape.FORK, DashManeuverGlyphs.OFF_RAMP_LEFT to TurnShape.FORK,
++        DashManeuverGlyphs.OFF_RAMP_SLIGHT_LEFT to TurnShape.FORK, DashManeuverGlyphs.MERGE_FROM_RIGHT to TurnShape.SLIGHT,
++        DashManeuverGlyphs.ON_RAMP_SLIGHT_LEFT to TurnShape.SLIGHT, DashManeuverGlyphs.ON_RAMP_LEFT to TurnShape.TURN,
++        DashManeuverGlyphs.ON_RAMP_SHARP_LEFT to TurnShape.SHARP,
++    )
++    private val RIGHT = mapOf(
++        DashManeuverGlyphs.SLIGHT_RIGHT to TurnShape.SLIGHT, DashManeuverGlyphs.TURN_RIGHT to TurnShape.TURN, DashManeuverGlyphs.SHARP_RIGHT to TurnShape.SHARP,
++        DashManeuverGlyphs.UTURN_RIGHT to TurnShape.UTURN, DashManeuverGlyphs.FORK_RIGHT to TurnShape.FORK, DashManeuverGlyphs.OFF_RAMP_RIGHT to TurnShape.FORK,
++        DashManeuverGlyphs.OFF_RAMP_SLIGHT_RIGHT to TurnShape.FORK, DashManeuverGlyphs.MERGE_FROM_LEFT to TurnShape.SLIGHT,
++        DashManeuverGlyphs.ON_RAMP_SLIGHT_RIGHT to TurnShape.SLIGHT, DashManeuverGlyphs.ON_RAMP_RIGHT to TurnShape.TURN,
++        DashManeuverGlyphs.ON_RAMP_SHARP_RIGHT to TurnShape.SHARP,
++    )
++    private val OTHER = mapOf(
++        DashManeuverGlyphs.ARRIVE to TurnShape.ARRIVE, DashManeuverGlyphs.ARRIVE_LEFT to TurnShape.ARRIVE, DashManeuverGlyphs.ARRIVE_RIGHT to TurnShape.ARRIVE,
++        DashManeuverGlyphs.DEPART to TurnShape.STRAIGHT, DashManeuverGlyphs.RECALCULATING to TurnShape.WAIT, DashManeuverGlyphs.SIGNAL_LOST to TurnShape.WAIT,
++        0x3E to TurnShape.FERRY,
++    )
++
++    /** The roundabout's exit of [glyph] (0 when its number is not known) and whether it is gone round clockwise, or null when it is no roundabout. */
++    fun roundabout(glyph: Int): Pair<Int, Boolean>? = when (glyph) {
++        in CCW_LOW until CCW_LOW + TEN -> glyph - CCW_LOW to false
++        in CCW_HIGH until CCW_HIGH + TEN -> glyph - CCW_HIGH + TEN to false
++        in CW_LOW until CW_LOW + TEN -> glyph - CW_LOW to true
++        in CW_HIGH until CW_HIGH + TEN -> glyph - CW_HIGH + TEN to true
++        else -> null
++    }
++
++    fun of(glyph: Int, dist: Int, unit: Int, road: String, comma: Boolean): TurnCard {
++        val round = roundabout(glyph)
++        val shape = LEFT[glyph] ?: RIGHT[glyph] ?: OTHER[glyph] ?: if (round != null) TurnShape.ROUNDABOUT else TurnShape.STRAIGHT
++        // While the route is worked out again its last distance says nothing.
++        val distance = if (shape == TurnShape.WAIT) "" else distance(dist, unit, comma)
++        return TurnCard(shape, glyph in RIGHT || round?.second == false, round?.first ?: 0, distance, road.trim())
++    }
++
++    /** "140 m", "2,3 km", "300 ft", "1.2 mi": the metres in tens from a hundred on, which also spares the dash a new picture each second. */
++    fun distance(dist: Int, unit: Int, comma: Boolean): String = when (unit) {
++        DashCommands.NAV_UNIT_METERS -> "${metres(dist)} m"
++        DashCommands.NAV_UNIT_FEET -> "$dist ft"
++        DashCommands.NAV_UNIT_MILE_TENTHS -> tenths(dist, comma) + " mi"
++        else -> tenths(dist, comma) + " km"
++    }
++
++    fun metres(m: Int): Int = if (m < ROUND_FROM_M) m else (m + TEN / 2) / TEN * TEN
++
++    private fun tenths(value: Int, comma: Boolean): String =
++        if (value % TEN == 0 || value >= TEN * TEN) "${(value + TEN / 2) / TEN}"
++        else String.format(Locale.US, "%.1f", value / TEN.toDouble()).let { if (comma) it.replace('.', ',') else it }
++}
+diff --git a/app/src/main/java/com/reau/app/service/CleoDash.kt b/app/src/main/java/com/reau/app/service/CleoDash.kt
+new file mode 100644
+index 00000000..c6b4f71a
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/service/CleoDash.kt
+@@ -0,0 +1,212 @@
++package com.reau.app.service
++
++import android.Manifest
++import android.annotation.SuppressLint
++import android.content.Context
++import android.content.pm.PackageManager
++import android.location.Location
++import android.location.LocationListener
++import android.location.LocationManager
++import android.os.Build
++import android.os.Looper
++import android.os.SystemClock
++import com.reau.app.R
++import com.reau.app.aa.AaScreen
++import com.reau.app.aa.AaScreens
++import com.reau.app.aa.JoystickBindings.Control
++import com.reau.app.cameras.CameraAhead
++import com.reau.app.cameras.CameraKeeper
++import com.reau.app.cameras.SpeedCamera
++import com.reau.app.cameras.SpeedCameras
++import com.reau.app.dash.CameraCard
++import com.reau.app.dash.OwnScreen
++import com.reau.app.dash.OwnScreens
++import com.reau.app.dash.PickerEntry
++import com.reau.app.dash.TopCard
++import com.reau.app.dash.TurnCard
++import com.reau.app.dash.TurnCards
++import com.reau.app.data.RideDiagnostics
++import com.reau.app.settings.REauSettings
++import com.reau.app.video.DashCompositor
++import com.reau.app.video.OwnWords
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.isActive
++import kotlinx.coroutines.launch
++import java.text.SimpleDateFormat
++import java.util.Date
++import java.util.Locale
++
++/**
++ * What Cleo adds to the dash's video over Android Auto: the next turn at the top (in the place of the dash's own arrow), the speed cameras ahead, the compass and the clock.
++ * Everything is worked out here a few times a second and given to the compositor only when it changed. A failure in it is told once and never touches the projection.
++ */
++internal class CleoDash(
++    private val context: Context,
++    private val scope: CoroutineScope,
++    private val compositor: DashCompositor,
++    private val settings: () -> REauSettings?,
++    /** The next turn and the metres to it, or null with no route. */
++    private val turn: () -> Pair<TurnCard, Int>?,
++    /** Whether the dash is in its map mode, where it passes no side of the joystick on while its arrow is hidden. */
++    private val joystickAsleep: () -> Boolean,
++) {
++    private val screens = OwnScreens()
++    private val keeper = CameraKeeper(context)
++    private val words by lazy {
++        OwnWords(
++            context.resources.getStringArray(R.array.compass_short).toList(), context.resources.getStringArray(R.array.compass_long).toList(),
++            context.getString(R.string.compass_altitude), context.getString(R.string.compass_wait),
++        )
++    }
++
++    @Volatile private var fix: Location? = null
++    @Volatile private var heading: Int? = null
++    @Volatile private var cameras: List<SpeedCamera> = emptyList()
++    @Volatile private var listening = false
++    private var topShown: TopCard? = null
++    private var screenShown: OwnScreen? = null
++    private var warnedOf: SpeedCamera? = null
++    private var failed = false
++
++    private val listener = object : LocationListener {
++        override fun onLocationChanged(location: Location) {
++            fix = location
++            if (location.hasBearing() && location.hasSpeed() && location.speed >= SpeedCameras.MOVING) heading = OwnScreens.heading(location.bearing)
++        }
++
++        // The callbacks that older Android versions still call.
++        @Deprecated("Deprecated in Java")
++        override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) = Unit
++
++        override fun onProviderEnabled(provider: String) = Unit
++
++        override fun onProviderDisabled(provider: String) = Unit
++    }
++
++    fun start() {
++        scope.launch {
++            while (isActive) {
++                runCatching { look() }.onFailure {
++                    if (!failed) RideDiagnostics.warn("cleo", "a look failed: ${it.javaClass.simpleName}")
++                    failed = true
++                }
++                delay(LOOK_MS)
++            }
++        }
++        // Apart from the looks: a slow network must never hold the next turn back.
++        scope.launch {
++            while (isActive) {
++                val at = freshFix()
++                val wanted = settings()?.cameraAlerts == true
++                cameras = if (!wanted) emptyList() else if (at == null) cameras else {
++                    runCatching { keeper.around(at.latitude, at.longitude, SystemClock.elapsedRealtime()) }.getOrDefault(cameras)
++                }
++                delay(CAMERAS_MS)
++            }
++        }
++    }
++
++    fun open(entry: PickerEntry) {
++        screens.open(entry)
++        RideDiagnostics.log("cleo", if (entry.own) "own screen: ${entry.name.lowercase()}" else "own screen closed")
++    }
++
++    /** Whether one of the own screens is on the glass. */
++    val ownUp: Boolean get() = screens.up != null
++
++    /** Whether the press was an own screen's: then it goes no further. */
++    fun press(control: Control?): Boolean = screens.press(control)
++
++    fun stop() {
++        listen(false)
++    }
++
++    private fun look() {
++        val now = settings() ?: return
++        listen(now.useLocation && (now.cameraAlerts || screens.up == PickerEntry.COMPASS))
++        val next = turn()
++        screens.turnIn(next?.second)
++        val screen = when (screens.up) {
++            PickerEntry.COMPASS -> OwnScreen.Compass(heading, freshFix()?.let(::altitude))
++            PickerEntry.CLOCK -> clock()
++            else -> null
++        }
++        if (screen != screenShown) {
++            screenShown = screen
++            compositor.setOwnScreen(screen, words)
++        }
++        // Over an own screen only a camera is told; the map comes back by itself for a turn.
++        val card = top(now, next?.first).let { if (screen == null) it else it?.camera?.let { camera -> TopCard(null, camera, null) } }
++        if (card != topShown) {
++            topShown = card
++            compositor.setTopCard(card)
++        }
++    }
++
++    private fun top(now: REauSettings, next: TurnCard?): TopCard? {
++        val onMap = AaScreens.watch.screen.value == AaScreen.NAV
++        val turn = next.takeIf { now.turnOnTop && onMap }
++        val camera = if (now.cameraAlerts) camera() else null
++        val hint = context.getString(R.string.joystick_wake).takeIf { now.turnOnTop && onMap && joystickAsleep() }
++        return TopCard(turn, camera, hint).takeIf { turn != null || camera != null || hint != null }
++    }
++
++    private fun camera(): CameraCard? {
++        val at = freshFix()?.takeIf { it.hasBearing() && it.hasSpeed() && it.speed >= SpeedCameras.MOVING }
++        val ahead: CameraAhead? = at?.let { SpeedCameras.ahead(it.latitude, it.longitude, it.bearing, cameras) }
++        if (ahead == null) {
++            warnedOf = null
++            return null
++        }
++        if (warnedOf != ahead.camera) {
++            warnedOf = ahead.camera
++            RideDiagnostics.log("cameras", "one ahead, limit ${ahead.camera.limit ?: "not known"}")
++        }
++        val limit = ahead.camera.limit
++        val metres = TurnCards.metres(ahead.metres)
++        return CameraCard(context.getString(R.string.camera_in, metres), limit, limit != null && at.speed * KMH > limit + TOLERANCE_KMH)
++    }
++
++    private fun clock(): OwnScreen.Clock {
++        val now = Date()
++        val locale = context.resources.configuration.locales[0] ?: Locale.getDefault()
++        val time = SimpleDateFormat(if (android.text.format.DateFormat.is24HourFormat(context)) "H:mm" else "h:mm", locale).format(now)
++        return OwnScreen.Clock(time, SimpleDateFormat(android.text.format.DateFormat.getBestDateTimePattern(locale, "EEEEdMMMM"), locale).format(now))
++    }
++
++    /** Above the sea where the phone knows it (Android 14 on), else the GPS's own height, some tens of metres off; in steps of five. */
++    private fun altitude(at: Location): Int? {
++        val metres = when {
++            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && at.hasMslAltitude() -> at.mslAltitudeMeters
++            at.hasAltitude() -> at.altitude
++            else -> return null
++        }
++        return (metres / ALTITUDE_STEP).toInt() * ALTITUDE_STEP
++    }
++
++    private fun freshFix(): Location? = fix?.takeIf { SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos < FRESH_NS }
++
++    @SuppressLint("MissingPermission") // checked in the first line that registers
++    private fun listen(wanted: Boolean) {
++        if (wanted == listening) return
++        val manager = context.getSystemService(LocationManager::class.java) ?: return
++        if (!wanted) {
++            runCatching { manager.removeUpdates(listener) }
++            listening = false
++            fix = null
++        } else if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
++            listening = runCatching { manager.requestLocationUpdates(LocationManager.GPS_PROVIDER, FIX_MS, 0f, listener, Looper.getMainLooper()) }.isSuccess
++        }
++    }
++
++    private companion object {
++        const val LOOK_MS = 250L
++        const val CAMERAS_MS = 5_000L
++        const val FIX_MS = 1_000L
++        const val FRESH_NS = 6_000_000_000L
++        const val KMH = 3.6f
++        const val TOLERANCE_KMH = 2
++        const val ALTITUDE_STEP = 5
++    }
++}
+diff --git a/app/src/main/java/com/reau/app/service/LiveSides.kt b/app/src/main/java/com/reau/app/service/LiveSides.kt
+index 598a4b18..384119db 100644
+--- a/app/src/main/java/com/reau/app/service/LiveSides.kt
++++ b/app/src/main/java/com/reau/app/service/LiveSides.kt
+@@ -694,6 +694,34 @@ internal class LiveSides(
+ 
+     private fun pickerCardChanged() = compositor.setPickerCard(pickerCard.current())
+ 
++    /** Cleo's own things on the dash's video: the next turn at the top, the cameras, the compass and the clock. */
++    private val cleo by lazy { CleoDash(appContext, scope, compositor, { tuned }, { session.turnCard() }, { session.inMapMode }) }
++
++    /** Whether [event] was for one of Cleo's own screens (the compass, the clock): then it goes no further. Never during a call. */
++    private fun ownPress(event: com.reau.app.dash.protocol.DashButtonEvent, joystick: JoystickMap): Boolean {
++        if (setup.card != null || wallpaper || joystick.callForLog() != com.reau.app.phone.CallState.IDLE) return false
++        val where = JoystickMap.whereOf(event)
++        if (where == null && event !is com.reau.app.dash.protocol.DashButtonEvent.JoystickBack) return false
++        return cleo.press(where?.second)
++    }
++
++    /**
++     * With the turn on Cleo's own card the rider is in the dash's media mode, where the sides come as the song's. Over the map they are the map's all the same: [event] goes on as the
++     * map mode's own side, unless the rider gave the media mode's side another action than moving Android Auto's focus. With the automatic crop off the screen is not known: as it came.
++     */
++    private fun overMap(event: com.reau.app.dash.protocol.DashButtonEvent, joystick: JoystickMap): com.reau.app.dash.protocol.DashButtonEvent {
++        val now = tuned?.takeIf { it.turnOnTop && it.autoCrop && !wallpaper } ?: return event
++        val (mode, control) = JoystickMap.whereOf(event) ?: return event
++        if (mode != JoystickBindings.Mode.MEDIA || com.reau.app.aa.AaScreens.watch.screen.value != com.reau.app.aa.AaScreen.NAV) return event
++        val action = joystick.bindings[JoystickBindings.Slot(mode, control, JoystickBindings.Gesture.ONCE)]
++        return when {
++            joystick.callForLog() != com.reau.app.phone.CallState.IDLE || !now.maneuverData -> event
++            control == JoystickBindings.Control.LEFT && action == JoystickBindings.Action.WHEEL_PREVIOUS -> com.reau.app.dash.protocol.DashButtonEvent.fromCode(MAP_LEFT)
++            control == JoystickBindings.Control.RIGHT && action == JoystickBindings.Action.WHEEL_NEXT -> com.reau.app.dash.protocol.DashButtonEvent.fromCode(MAP_RIGHT)
++            else -> event
++        }
++    }
++
+     /** Whether [event] was the app picker's ([com.reau.app.dash.AppPicker]): then it goes no further. Never during a call, under the volume lock or without Android Auto. */
+     private fun pickerPress(event: com.reau.app.dash.protocol.DashButtonEvent, joystick: JoystickMap, open: (AaCommand) -> Unit): Boolean {
+         val settings = tuned?.takeIf { it.appPicker && !wallpaper } ?: return false
+@@ -710,14 +738,15 @@ internal class LiveSides(
+         val mapDown = settings.simpleMode && where == (JoystickBindings.Mode.MAP to JoystickBindings.Control.DOWN) && !gridKeys.onGrid(screen, now)
+         val opens = mapDown || (where != null &&
+             joystick.bindings[JoystickBindings.Slot(where.first, where.second, JoystickBindings.Gesture.ONCE)] == JoystickBindings.Action.HOME)
+-        val onMap = screen == com.reau.app.aa.AaScreen.NAV
++        val onMap = screen == com.reau.app.aa.AaScreen.NAV && !cleo.ownUp
+         val step = appPicker.press(where?.second, opens, com.reau.app.dash.PickerEntry.decode(settings.appPickerShows), onMap, now) ?: return false
+         when (step) {
+             is com.reau.app.dash.AppPicker.Step.Show -> pickerCard.show(
+                 com.reau.app.dash.PickerCard(appPicker.shown, appPicker.shown.map { pickerName(it) }, step.marked, appContext.getString(R.string.picker_hint)),
+             )
+             is com.reau.app.dash.AppPicker.Step.Open -> {
+-                open(AaCommand.Key(step.entry.keycode))
++                if (!step.entry.own) open(AaCommand.Key(step.entry.keycode))
++                cleo.open(step.entry)
+                 if (step.entry == com.reau.app.dash.PickerEntry.ALL) gridKeys.gridOpened(now) else gridKeys.gridLeft()
+                 pickerCard.clear()
+                 RideDiagnostics.log("dash", "app picker: opens ${step.entry.name.lowercase()}")
+@@ -734,6 +763,8 @@ internal class LiveSides(
+             com.reau.app.dash.PickerEntry.MUSIC -> R.string.picker_music
+             com.reau.app.dash.PickerEntry.CALLS -> R.string.picker_calls
+             com.reau.app.dash.PickerEntry.ALL -> R.string.picker_all
++            com.reau.app.dash.PickerEntry.COMPASS -> R.string.picker_compass
++            com.reau.app.dash.PickerEntry.CLOCK -> R.string.picker_clock
+         },
+     )
+ 
+@@ -1069,6 +1100,8 @@ internal class LiveSides(
+             joystick.volumeLock.enabled = setup.settings.volumeCard
+             callCardSwitch(setup.settings.callCard)
+             session.maneuverCircleEnabled = setup.settings.maneuverRing
++            session.turnOnVideo = setup.settings.turnOnTop
++            if (setup.card == null) cleo.start()
+             session.ringCycleOn = setup.settings.infoRing
+             session.infoInPlace = setup.settings.infoRingInPlace
+             session.infoTitle.source = { tuned?.let(setup.infoTitle) }
+@@ -1184,8 +1217,9 @@ internal class LiveSides(
+                 send(keys)
+                 focus.inputSent(android.os.SystemClock.elapsedRealtime())
+             }
+-            val taken = messagePress(event) || pickerPress(event, joystick) { toAndroidAuto(listOf(it)) } || gridPress(event, joystick, toAndroidAuto)
+-            if (!taken) pressed(event)
++            val taken = messagePress(event) || pickerPress(event, joystick) { toAndroidAuto(listOf(it)) } || ownPress(event, joystick) ||
++                gridPress(event, joystick, toAndroidAuto)
++            if (!taken) pressed(overMap(event, joystick))
+         }
+         // Behind its switch, and only with Android Auto told of a touch screen.
+         if (setup.card == null && setup.aaConfig.touch && setup.settings?.clearAaFocus == true) {
+@@ -1886,6 +1920,7 @@ internal class LiveSides(
+                 "volume watch" to { volumeWatch.stop() },
+                 "parking" to { parkWhenGone(null) },
+                 "app picker" to { pickerCard.drop() },
++                "cleo" to { cleo.stop() },
+                 "messages" to {
+                     com.reau.app.messages.MessageHub.stop(messageHeard)
+                     messageCard.drop()
+@@ -1972,6 +2007,7 @@ internal class LiveSides(
+             // `tuned` (set above) is what the beat, the music card and the route read; the weather, just switched on, is fetched now.
+             if (LiveTuning.Step.DASH_EXTRAS in steps) {
+                 session.maneuverCircleEnabled = settings.maneuverRing
++                session.turnOnVideo = settings.turnOnTop
+                 volumeCard.enabled = settings.volumeCard
+                 messageCard.enabled = settings.messageCard
+                 followMapZoom(settings)
+@@ -2120,6 +2156,10 @@ private fun clearFocusWhenIdle(
+ /** How long the card says whether the answer to a message went. */
+ /** How long after Android Auto's session begins the map is asked for: it takes no key while it is still drawing its first screen. */
+ private const val MAP_FIRST_MS = 2_500L
++
++/** The dash's codes for the left and the right of its map mode. */
++private const val MAP_LEFT = 0x14
++private const val MAP_RIGHT = 0x13
+ private const val MESSAGE_ANSWER_SHOW_MS = 3_000L
+ 
+ /** How often the weather is looked at (the fetch itself waits [com.reau.app.weather.WeatherKeeper.REFRESH_MS]). */
+diff --git a/app/src/main/java/com/reau/app/service/LiveTuning.kt b/app/src/main/java/com/reau/app/service/LiveTuning.kt
+index 4074c127..5cc4d119 100644
+--- a/app/src/main/java/com/reau/app/service/LiveTuning.kt
++++ b/app/src/main/java/com/reau/app/service/LiveTuning.kt
+@@ -118,7 +118,8 @@ object LiveTuning {
+             before.infoRingSeconds != after.infoRingSeconds || before.infoRingInPlace != after.infoRingInPlace ||
+             before.infoTitle != after.infoTitle ||
+             before.maneuverRing != after.maneuverRing || before.volumeCard != after.volumeCard || before.callCard != after.callCard ||
+-            before.messageCard != after.messageCard || before.mapOnlyZoom != after.mapOnlyZoom
++            before.messageCard != after.messageCard || before.mapOnlyZoom != after.mapOnlyZoom ||
++            before.turnOnTop != after.turnOnTop
+ 
+     /**
+      * What a stream to the dash is made with. [frameSize] is the encoder's picture: it is fixed for the whole stream (a change of size needs a
+diff --git a/app/src/main/java/com/reau/app/settings/REauSettings.kt b/app/src/main/java/com/reau/app/settings/REauSettings.kt
+index 7e9942f5..d32b3cb7 100644
+--- a/app/src/main/java/com/reau/app/settings/REauSettings.kt
++++ b/app/src/main/java/com/reau/app/settings/REauSettings.kt
+@@ -284,7 +284,11 @@ data class REauSettings(
+     /** The joystick button of the app menu opens REau's own picker on the dash's video ([com.reau.app.dash.AppPicker]), with the destinations of [appPickerShows]. */
+     val appPicker: Boolean = true,
+     /** The picker's destinations, by the names of [com.reau.app.dash.PickerEntry]. */
+-    val appPickerShows: String = "MAP-MUSIC-CALLS-ALL",
++    val appPickerShows: String = "MAP-MUSIC-CALLS-ALL-COMPASS-CLOCK",
++    /** The next turn on Cleo's own card at the top of the video, with the dash's arrow hidden ([com.reau.app.dash.DashSession.turnOnVideo]). */
++    val turnOnTop: Boolean = true,
++    /** The speed cameras of OpenStreetMap that are ahead ([com.reau.app.cameras.SpeedCameras]); needs [useLocation]. */
++    val cameraAlerts: Boolean = true,
+     /**
+      * A minute after the joystick, one touch takes Android Auto's blue focus
+      * away ([com.reau.app.aa.FocusClearer]); on by default. Taken at the next start.
+diff --git a/app/src/main/java/com/reau/app/settings/SettingsInUse.kt b/app/src/main/java/com/reau/app/settings/SettingsInUse.kt
+index 4b9511a1..b97c5b69 100644
+--- a/app/src/main/java/com/reau/app/settings/SettingsInUse.kt
++++ b/app/src/main/java/com/reau/app/settings/SettingsInUse.kt
+@@ -22,7 +22,8 @@ object SettingsInUse {
+         "resumeAfterKill", "quietReaction", "strongerVideo", "containBigFrames", "tripperPod", "videoEncoder",
+         "reactToStalledOutput", "googleHeadUnit",
+         "answerCalls", "phoneTouch", "dashMusic", "dashCaller", "gemini",
+-        "joystickProfile", "actionEcho", "joystickLegend", "volumeCard", "callCard", "messageCard", "messageVoice", "messageFrom", "messageReply", "simpleMode", "mapSize", "mapOnlyZoom", "appPicker", "appPickerShows", "aaNewProtocol", "clearAaFocus", "dashMask", "spokenAlerts",
++        "joystickProfile", "actionEcho", "joystickLegend", "volumeCard", "callCard", "messageCard", "messageVoice", "messageFrom", "messageReply", "simpleMode", "mapSize", "mapOnlyZoom", "appPicker", "appPickerShows",
++        "turnOnTop", "cameraAlerts", "aaNewProtocol", "clearAaFocus", "dashMask", "spokenAlerts",
+         "statsOverlay", "buttonOverlay", "fpsTestCard", "fpsTestCardFps",
+         "dashPhoneStatus", "dashAlbumArt", "dashWeather", "infoRing", "infoRingData", "infoRingCarousel", "infoRingSeconds",
+         "infoRingInPlace", "infoTitle",
+diff --git a/app/src/main/java/com/reau/app/settings/SettingsStore.kt b/app/src/main/java/com/reau/app/settings/SettingsStore.kt
+index ca68b60e..d054315f 100644
+--- a/app/src/main/java/com/reau/app/settings/SettingsStore.kt
++++ b/app/src/main/java/com/reau/app/settings/SettingsStore.kt
+@@ -360,6 +360,8 @@ class SettingsStore(
+             mapOnlyZoom = prefs.getBoolean(KEY_MAP_ONLY_ZOOM, defaults.mapOnlyZoom),
+             appPicker = prefs.getBoolean(KEY_APP_PICKER, defaults.appPicker),
+             appPickerShows = prefs.getString(KEY_APP_PICKER_SHOWS, null) ?: defaults.appPickerShows,
++            turnOnTop = prefs.getBoolean(KEY_TURN_ON_TOP, defaults.turnOnTop),
++            cameraAlerts = prefs.getBoolean(KEY_CAMERA_ALERTS, defaults.cameraAlerts),
+             clearAaFocus = prefs.getBoolean(KEY_CLEAR_AA_FOCUS, defaults.clearAaFocus),
+             dashMask = prefs.getBoolean(KEY_DASH_MASK, defaults.dashMask),
+             spokenAlerts = prefs.getBoolean(KEY_SPOKEN_ALERTS, defaults.spokenAlerts),
+@@ -520,6 +522,8 @@ class SettingsStore(
+             putBoolean(KEY_MAP_ONLY_ZOOM, s.mapOnlyZoom)
+             putBoolean(KEY_APP_PICKER, s.appPicker)
+             putString(KEY_APP_PICKER_SHOWS, s.appPickerShows)
++            putBoolean(KEY_TURN_ON_TOP, s.turnOnTop)
++            putBoolean(KEY_CAMERA_ALERTS, s.cameraAlerts)
+             putBoolean(KEY_CLEAR_AA_FOCUS, s.clearAaFocus)
+             putBoolean(KEY_DASH_MASK, s.dashMask)
+             putBoolean(KEY_SPOKEN_ALERTS, s.spokenAlerts)
+@@ -755,7 +759,10 @@ class SettingsStore(
+         private const val KEY_MAP_SIZE = "mapSize"
+         private const val KEY_MAP_ONLY_ZOOM = "mapOnlyZoom"
+         private const val KEY_APP_PICKER = "appPicker"
+-        private const val KEY_APP_PICKER_SHOWS = "appPickerShows"
++        // A name of its own since 1.3: what 1.2 kept has no compass and no clock, and would hide them.
++        private const val KEY_APP_PICKER_SHOWS = "appPickerShows13"
++        private const val KEY_TURN_ON_TOP = "turnOnTop"
++        private const val KEY_CAMERA_ALERTS = "cameraAlerts"
+         private const val KEY_CLEAR_AA_FOCUS = "clear_aa_focus"
+ 
+         fun open(context: Context): SettingsStore {
+diff --git a/app/src/main/java/com/reau/app/ui/CleoScreen.kt b/app/src/main/java/com/reau/app/ui/CleoScreen.kt
+index f1bd08f5..44aa31f2 100644
+--- a/app/src/main/java/com/reau/app/ui/CleoScreen.kt
++++ b/app/src/main/java/com/reau/app/ui/CleoScreen.kt
+@@ -400,6 +400,18 @@ internal fun CleoSettings(s: REauSettings, change: (REauSettings) -> Unit) {
+             }
+         }
+     }
++    SettingsGroup(null, stringResource(R.string.cleo_riding), listOf(
++        {
++            SettingSwitch(R.string.turn_top_title, R.string.turn_top_sub, R.string.turn_top, s.turnOnTop, "cleo_turn_top", now = true) {
++                change(s.copy(turnOnTop = it))
++            }
++        },
++        {
++            SettingSwitch(R.string.cameras_title, R.string.cameras_sub, R.string.cameras, s.cameraAlerts, "cleo_cameras", now = true) {
++                change(s.copy(cameraAlerts = it))
++            }
++        },
++    ))
+     if (s.messageCard) {
+         SettingsGroup(null, stringResource(R.string.group_messages), listOf(
+             {
+@@ -423,6 +435,8 @@ private val PickerEntry.chip: Int
+         PickerEntry.MUSIC -> R.string.cleo_chip_music
+         PickerEntry.CALLS -> R.string.cleo_chip_calls
+         PickerEntry.ALL -> R.string.cleo_chip_apps
++        PickerEntry.COMPASS -> R.string.picker_compass
++        PickerEntry.CLOCK -> R.string.picker_clock
+     }
+ 
+ @Composable
+diff --git a/app/src/main/java/com/reau/app/ui/SettingsGarage.kt b/app/src/main/java/com/reau/app/ui/SettingsGarage.kt
+index 514cac95..282069fc 100644
+--- a/app/src/main/java/com/reau/app/ui/SettingsGarage.kt
++++ b/app/src/main/java/com/reau/app/ui/SettingsGarage.kt
+@@ -51,6 +51,8 @@ private val PickerEntry.label: Int
+         PickerEntry.MUSIC -> R.string.picker_show_music
+         PickerEntry.CALLS -> R.string.picker_show_calls
+         PickerEntry.ALL -> R.string.picker_show_all
++        PickerEntry.COMPASS -> R.string.picker_compass
++        PickerEntry.CLOCK -> R.string.picker_clock
+     }
+ 
+ /** What the motorcycle shows: the destinations of the joystick's picker, then each thing the dash can have besides the map. */
+@@ -69,7 +71,7 @@ internal fun ScreensGroup(s: REauSettings, change: (REauSettings) -> Unit) {
+         add { Shown(R.string.screens_music_title, R.string.screens_music_sub, s.dashMusic, "screens_music") { change(s.copy(dashMusic = it)) } }
+         add { Shown(R.string.screens_weather_title, R.string.screens_weather_sub, s.dashWeather, "screens_weather") { change(s.copy(dashWeather = it)) } }
+         add { Shown(R.string.screens_info_title, R.string.screens_info_sub, s.infoRing, "screens_info") { change(s.copy(infoRing = it)) } }
+-        add {
++        if (!s.turnOnTop) add {
+             SettingSwitch(R.string.screens_turn_title, R.string.screens_turn_sub, R.string.screens_turn, s.maneuverRing, "screens_turn", now = true) {
+                 change(s.copy(maneuverRing = it))
+             }
+diff --git a/app/src/main/java/com/reau/app/video/CompositorGl.kt b/app/src/main/java/com/reau/app/video/CompositorGl.kt
+index bb010493..0bac107e 100644
+--- a/app/src/main/java/com/reau/app/video/CompositorGl.kt
++++ b/app/src/main/java/com/reau/app/video/CompositorGl.kt
+@@ -100,6 +100,14 @@ internal class CompositorGl {
+     private var pickerW = 0
+     private var pickerH = 0
+ 
++    // Cleo's top card (TopCardInk) and its own screens (OwnScreenInk).
++    private var topTexture = 0
++    private var topW = 0
++    private var topH = 0
++    private var ownTexture = 0
++    private var ownW = 0
++    private var ownH = 0
++
+     // The info ring (InfoRingInk): the same program, a texture of its own.
+     private var ringTexture = 0
+     private var ringW = 0
+@@ -357,6 +365,34 @@ internal class CompositorGl {
+         pickerH = bitmap.height
+     }
+ 
++    /** The picture of Cleo's top card ([TopCardInk.render]), or null for none; copied at once. Drawn by [drawTopCard]. */
++    fun setTopCard(bitmap: Bitmap?) {
++        if (bitmap == null) {
++            topW = 0
++            topH = 0
++            return
++        }
++        if (overlayProgram == 0) initOverlay()
++        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, topTexture)
++        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
++        topW = bitmap.width
++        topH = bitmap.height
++    }
++
++    /** The picture of Cleo's own screen ([OwnScreenInk.render]), or null for none; copied at once. Drawn by [drawOwnScreen]. */
++    fun setOwnScreen(bitmap: Bitmap?) {
++        if (bitmap == null) {
++            ownW = 0
++            ownH = 0
++            return
++        }
++        if (overlayProgram == 0) initOverlay()
++        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ownTexture)
++        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
++        ownW = bitmap.width
++        ownH = bitmap.height
++    }
++
+     /** The picture of the info ring ([InfoRingInk.render]), or null for none; copied at once, as [setOverlay] does. */
+     fun setRing(bitmap: Bitmap?) {
+         if (bitmap == null) {
+@@ -440,8 +476,8 @@ internal class CompositorGl {
+         overlayProgram = buildProgram(vs, fs)
+         overlayPosition = GLES20.glGetAttribLocation(overlayProgram, "aPosition")
+         overlayTexCoord = GLES20.glGetAttribLocation(overlayProgram, "aTexCoord")
+-        val ids = IntArray(10)
+-        GLES20.glGenTextures(10, ids, 0)
++        val ids = IntArray(12)
++        GLES20.glGenTextures(12, ids, 0)
+         overlayTexture = ids[0]
+         badgeTexture = ids[1]
+         ringTexture = ids[2]
+@@ -452,6 +488,8 @@ internal class CompositorGl {
+         callTexture = ids[7]
+         messageTexture = ids[8]
+         pickerTexture = ids[9]
++        topTexture = ids[10]
++        ownTexture = ids[11]
+         for (texture in ids) {
+             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture)
+             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+@@ -496,7 +534,13 @@ internal class CompositorGl {
+     fun drawPickerCard() = drawQuad(pickerTexture, pickerW, pickerH, 0, 0)
+ 
+     /** Lays the message card under the volume card's place, over what [draw] drew. Nothing without a picture from [setMessageCard]. */
+-    fun drawMessageCard() = drawQuad(messageTexture, messageW, messageH, MessageCardLayout.X, MessageCardLayout.Y)
++    fun drawMessageCard(down: Int = 0) = drawQuad(messageTexture, messageW, messageH, MessageCardLayout.X, MessageCardLayout.Y + down)
++
++    /** Lays the next turn and the camera at the top of the frame. Nothing without a picture from [setTopCard]. */
++    fun drawTopCard() = drawQuad(topTexture, topW, topH, TopCardLayout.X, TopCardLayout.Y)
++
++    /** Lays Cleo's own screen over the whole frame. Nothing without a picture from [setOwnScreen]. */
++    fun drawOwnScreen() = drawQuad(ownTexture, ownW, ownH, 0, 0)
+ 
+     /** Lays the info ring on the right of the frame, over what [draw] drew. Nothing without a picture from [setRing]. */
+     fun drawRing() = drawQuad(ringTexture, ringW, ringH, if (ringInPlace) InfoRingSpot.PLACE_X else InfoRingSpot.X, InfoRingSpot.Y)
+diff --git a/app/src/main/java/com/reau/app/video/DashCompositor.kt b/app/src/main/java/com/reau/app/video/DashCompositor.kt
+index caf5cfb6..b0195cd8 100644
+--- a/app/src/main/java/com/reau/app/video/DashCompositor.kt
++++ b/app/src/main/java/com/reau/app/video/DashCompositor.kt
+@@ -607,6 +607,44 @@ class DashCompositor(private val log: (String) -> Unit) {
+         redrawSoon()
+     }
+ 
++    /** Cleo's top card (the next turn, the camera ahead), or null for none. */
++    private var topCard: com.reau.app.dash.TopCard? = null
++
++    /** Shows Cleo's top card on the dash's video from the next frame; null takes it off. */
++    fun setTopCard(card: com.reau.app.dash.TopCard?) = onGlThread(wait = false) {
++        if (card == topCard) return@onGlThread
++        topCard = card
++        runCatching {
++            val picture = card?.let { TopCardInk.render(it) }
++            gl.setTopCard(picture)
++            picture?.recycle()
++        }.onFailure {
++            topCard = null
++            gl.setTopCard(null)
++            log("compositor: the top card failed and is off: ${it.javaClass.simpleName}")
++        }
++        redrawSoon()
++    }
++
++    /** Cleo's own screen (the compass, the clock), or null for Android Auto's picture. */
++    private var ownScreen: com.reau.app.dash.OwnScreen? = null
++
++    /** Shows Cleo's own screen over the picture from the next frame; null takes it off. */
++    fun setOwnScreen(screen: com.reau.app.dash.OwnScreen?, words: OwnWords) = onGlThread(wait = false) {
++        if (screen == ownScreen) return@onGlThread
++        ownScreen = screen
++        runCatching {
++            val picture = screen?.let { OwnScreenInk.render(it, words) }
++            gl.setOwnScreen(picture)
++            picture?.recycle()
++        }.onFailure {
++            ownScreen = null
++            gl.setOwnScreen(null)
++            log("compositor: the own screen failed and is off: ${it.javaClass.simpleName}")
++        }
++        redrawSoon()
++    }
++
+     /** Lays the info ring in the place of the dash's manoeuvre bubble ([inPlace]) or on the right; drawn again at once. */
+     fun setInfoRingPlace(inPlace: Boolean) = onGlThread(wait = false) {
+         if (gl.ringInPlace == inPlace) return@onGlThread
+@@ -917,8 +955,10 @@ class DashCompositor(private val log: (String) -> Unit) {
+ 
+     /** What goes over the picture, in this order: the info ring, then the legend, the volume card and the call card as [OverlayRules] says, and the stuck-picture badge on top. */
+     private fun drawNotices() {
+-        if (infoRing != null) gl.drawRing()
++        if (ownScreen != null) gl.drawOwnScreen() else if (infoRing != null) gl.drawRing()
+         val call = callCard
++        // The volume card and the call are for a moment, in the same place: they go in the place of the top card, not over it.
++        if (volumeCard == null && call == null) gl.drawTopCard()
+         val notices = if (messageCard == null && pickerCard == null) {
+             OverlayRules.drawn(volume = volumeCard != null, call = call != null, legend = legend != null)
+         } else {
+@@ -927,7 +967,7 @@ class DashCompositor(private val log: (String) -> Unit) {
+         if (notices.legend) gl.drawLegend()
+         if (notices.volume) gl.drawVolumeCard()
+         if (notices.call) gl.drawCallCard()
+-        if (notices.message) if (pickerCard != null) gl.drawPickerCard() else gl.drawMessageCard()
++        if (notices.message) if (pickerCard != null) gl.drawPickerCard() else gl.drawMessageCard(TopCardLayout.messageDown(topCard))
+         if (staleBadge != null) gl.drawBadge()
+     }
+ 
+diff --git a/app/src/main/java/com/reau/app/video/OwnScreenInk.kt b/app/src/main/java/com/reau/app/video/OwnScreenInk.kt
+new file mode 100644
+index 00000000..bfd0bed6
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/video/OwnScreenInk.kt
+@@ -0,0 +1,111 @@
++package com.reau.app.video
++
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.graphics.Paint
++import android.graphics.Path
++import android.graphics.RectF
++import android.graphics.Typeface
++import androidx.core.graphics.createBitmap
++import com.reau.app.dash.OwnScreen
++import com.reau.app.dash.OwnScreens
++import kotlin.math.abs
++
++/** The names an own screen needs, in the rider's language: the eight points from the north clockwise, short and long, and the line under the altitude. */
++data class OwnWords(val short: List<String>, val long: List<String>, val altitude: String, val noHeading: String)
++
++/** Cleo's compass and clock, as a picture of the whole frame for the compositor. */
++object OwnScreenInk {
++    private const val GROUND = 0xFF10211B.toInt()
++    private const val HILLS = 0xFF1B332A.toInt()
++    private const val MARK = 0xFF4C7363.toInt()
++    private const val WORDS = 0xFFF2F0E6.toInt()
++    private const val SOFT = 0xFFA9C2B5.toInt()
++    private const val ORANGE = 0xFFF2812E.toInt()
++    private const val CX = DashGlass.CENTER_X.toFloat()
++    private const val TICK = 15
++    private const val POINT = 45
++    private const val SEEN = 84
++    private val RIDGE = floatArrayOf(
++        0f, 236f, 58f, 202f, 98f, 224f, 160f, 174f, 212f, 218f, 252f, 196f, 310f, 236f, 370f, 180f, 418f, 222f, 462f, 198f, 526f, 238f,
++    )
++
++    fun render(screen: OwnScreen, words: OwnWords): Bitmap {
++        val bitmap = createBitmap(DashGlass.FRAME_W, DashGlass.FRAME_H)
++        val canvas = Canvas(bitmap)
++        canvas.drawColor(GROUND)
++        when (screen) {
++            is OwnScreen.Compass -> compass(canvas, screen, words)
++            is OwnScreen.Clock -> clock(canvas, screen)
++        }
++        return bitmap
++    }
++
++    /** The mountains of the menu and of the clock. */
++    fun hills(canvas: Canvas) {
++        val path = Path().apply {
++            moveTo(0f, DashGlass.FRAME_H.toFloat())
++            for (i in RIDGE.indices step 2) lineTo(RIDGE[i], RIDGE[i + 1])
++            lineTo(DashGlass.FRAME_W.toFloat(), DashGlass.FRAME_H.toFloat())
++            close()
++        }
++        canvas.drawPath(path, fill(HILLS))
++    }
++
++    private fun clock(canvas: Canvas, screen: OwnScreen.Clock) {
++        hills(canvas)
++        canvas.drawArc(RectF(CX - 236f, CX - 236f, CX + 236f, CX + 236f), -176f, 172f, false, pen(ORANGE, 4f))
++        text(canvas, screen.time, 162f, 104f, WORDS)
++        text(canvas, screen.date, 206f, 24f, SOFT)
++    }
++
++    private fun compass(canvas: Canvas, screen: OwnScreen.Compass, words: OwnWords) {
++        val heading = screen.heading
++        if (heading != null) {
++            for (mark in 0 until 360 step TICK) {
++                val off = Math.floorMod(mark - heading + 180, 360) - 180
++                if (abs(off) > SEEN) continue
++                val main = mark % POINT == 0
++                val north = mark == 0
++                val save = canvas.save()
++                canvas.rotate(off.toFloat(), CX, CX)
++                canvas.drawLine(CX, 19f, CX, if (main) 41f else 31f, pen(if (north) ORANGE else if (main) WORDS else MARK, if (main) 5f else 3f))
++                canvas.restoreToCount(save)
++                if (main) {
++                    val angle = Math.toRadians(off.toDouble())
++                    val label = letters(23f, if (north) ORANGE else SOFT)
++                    canvas.drawText(words.short[mark / POINT], CX + 200f * Math.sin(angle).toFloat(), CX - 200f * Math.cos(angle).toFloat() + 8f, label)
++                }
++            }
++            canvas.drawPath(Path().apply { moveTo(CX, 34f); lineTo(CX + 10f, 15f); lineTo(CX - 10f, 15f); close() }, fill(ORANGE))
++        }
++        text(canvas, if (heading == null) words.noHeading else words.long[OwnScreens.point(heading)], 158f, if (heading == null) 26f else 54f, WORDS)
++        if (heading != null) text(canvas, "$heading°", 196f, 30f, ORANGE)
++        screen.altitude?.let {
++            text(canvas, "$it m", 246f, 30f, WORDS)
++            text(canvas, words.altitude, 272f, 18f, SOFT)
++        }
++    }
++
++    private fun text(canvas: Canvas, words: String, baseline: Float, size: Float, ink: Int) {
++        val paint = letters(size, ink)
++        val room = 360f
++        val wide = paint.measureText(words)
++        if (wide > room) paint.textSize = size * room / wide
++        canvas.drawText(words, CX, baseline, paint)
++    }
++
++    private fun letters(size: Float, ink: Int) = fill(ink).apply {
++        typeface = Typeface.DEFAULT_BOLD
++        textSize = size
++        textAlign = Paint.Align.CENTER
++    }
++
++    private fun fill(ink: Int) = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink }
++
++    private fun pen(ink: Int, width: Float) = fill(ink).apply {
++        style = Paint.Style.STROKE
++        strokeWidth = width
++        strokeCap = Paint.Cap.ROUND
++    }
++}
+diff --git a/app/src/main/java/com/reau/app/video/PickerCardInk.kt b/app/src/main/java/com/reau/app/video/PickerCardInk.kt
+index c0f6d005..78065381 100644
+--- a/app/src/main/java/com/reau/app/video/PickerCardInk.kt
++++ b/app/src/main/java/com/reau/app/video/PickerCardInk.kt
+@@ -13,33 +13,35 @@ import com.reau.app.dash.PickerCard
+ import com.reau.app.dash.PickerEntry
+ 
+ /**
+- * Where everything of the menu goes, over the whole frame of the round glass: the marked destination big in the middle, its neighbours smaller at the sides, its name and the
+- * joystick's line under it. Nothing is in the corner that the dash's own manoeuvre bubble covers ([DashMask]); no Android class here.
++ * Where everything of the menu goes, over the whole frame of the round glass: the destinations on an arc that follows its edge, the marked one big at the top, its name in the
++ * middle and the joystick's line under it. No Android class here.
+  */
+ object PickerCardLayout {
+     const val WIDTH = DashGlass.FRAME_W
+     const val HEIGHT = DashGlass.FRAME_H
+     const val CENTER_X = DashGlass.CENTER_X.toFloat()
+-    const val ROW_Y = 104f
+-    const val BIG_R = 50f
+-    const val SMALL_R = 33f
+-    const val SIDE_DX = 132f
+-    const val NAME_BASELINE = 194f
+-    const val NAME_LETTERS = 36f
+-    const val NAME_MOST = 230f
+-    const val DOTS_Y = 216f
+-    const val DOT_R = 4.5f
+-    const val DOT_GAP = 18f
+-    const val HINT_BASELINE = 250f
+-    const val HINT_LETTERS = 18f
++    const val CENTER_Y = DashGlass.CENTER_Y.toFloat()
+ 
+-    /** The entries drawn at the left and at the right of [marked]: with two there is only the one at the right, with one none. */
+-    fun sides(marked: Int, count: Int): Pair<Int?, Int?> =
+-        Math.floorMod(marked - 1, count).takeIf { count > 2 } to Math.floorMod(marked + 1, count).takeIf { count > 1 }
++    /** The arc of the destinations and the degrees from one to the next. */
++    const val ARC_R = 204f
++    const val STEP = 26
++    const val BIG_R = 40f
++    const val SMALL_R = 22f
++    const val NAME_BASELINE = 178f
++    const val NAME_LETTERS = 46f
++    const val NAME_MOST = 270f
++    const val HINT_BASELINE = 262f
++    const val HINT_LETTERS = 19f
+ 
+-    fun dotX(i: Int, count: Int): Float = CENTER_X + (i - (count - 1) / 2f) * DOT_GAP
++    /** Every entry once, as its index and its place on the arc: 0 at the top, negative to the left. With an even count the odd one out goes to the right. */
++    fun slots(marked: Int, count: Int): List<Pair<Int, Int>> = (-(count - 1) / 2..count / 2).map { Math.floorMod(marked + it, count) to it }
+ 
+-    /** The size at which a name [measured] wide at [NAME_LETTERS] fits beside the bubble. */
++    /** The centre of the place [slot] of the arc. */
++    fun at(slot: Int): Pair<Float, Float> = Math.toRadians((slot * STEP).toDouble()).let {
++        CENTER_X + ARC_R * Math.sin(it).toFloat() to CENTER_Y - ARC_R * Math.cos(it).toFloat()
++    }
++
++    /** The size at which a name [measured] wide at [NAME_LETTERS] fits inside the arc. */
+     fun letters(measured: Float): Float = if (measured <= NAME_MOST) NAME_LETTERS else NAME_LETTERS * NAME_MOST / measured
+ }
+ 
+@@ -49,7 +51,8 @@ object PickerCardInk {
+     private const val WORDS = 0xFFF2F0E6.toInt()
+     private const val SOFT = 0xFFA9C2B5.toInt()
+     private const val GOLD = 0xFFF2812E.toInt()
+-    private const val CELL = 0xFF25453A.toInt()
++    private const val CELL = 0xFF24483A.toInt()
++    private const val ARC = 0xFF4C7363.toInt()
+ 
+     /** The icons are drawn on a 24 by 24 grid. */
+     private const val GRID = 24f
+@@ -58,12 +61,21 @@ object PickerCardInk {
+         val bitmap = createBitmap(PickerCardLayout.WIDTH, PickerCardLayout.HEIGHT)
+         val canvas = Canvas(bitmap)
+         canvas.drawColor(BACKGROUND)
++        OwnScreenInk.hills(canvas)
+         val x = PickerCardLayout.CENTER_X
+-        val count = card.entries.size
+-        val (left, right) = PickerCardLayout.sides(card.marked, count)
+-        left?.let { disk(canvas, card.entries[it], x - PickerCardLayout.SIDE_DX, PickerCardLayout.SMALL_R, CELL, WORDS) }
+-        right?.let { disk(canvas, card.entries[it], x + PickerCardLayout.SIDE_DX, PickerCardLayout.SMALL_R, CELL, WORDS) }
+-        disk(canvas, card.entries[card.marked], x, PickerCardLayout.BIG_R, GOLD, BACKGROUND)
++        val r = PickerCardLayout.ARC_R
++        val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = ARC
++            style = Paint.Style.STROKE
++            strokeWidth = 3f
++        }
++        canvas.drawArc(RectF(x - r, PickerCardLayout.CENTER_Y - r, x + r, PickerCardLayout.CENTER_Y + r), -174f, 168f, false, line)
++        for ((index, slot) in PickerCardLayout.slots(card.marked, card.entries.size)) {
++            val (cx, cy) = PickerCardLayout.at(slot)
++            if (slot == 0) disk(canvas, card.entries[index], cx, cy, PickerCardLayout.BIG_R, GOLD, BACKGROUND)
++            else disk(canvas, card.entries[index], cx, cy, PickerCardLayout.SMALL_R, CELL, WORDS)
++        }
++        canvas.drawPath(shape(x to 105f, x + 9f to 117f, x - 9f to 117f), fill(GOLD))
+         val words = fill(WORDS).apply {
+             typeface = Typeface.DEFAULT_BOLD
+             textAlign = Paint.Align.CENTER
+@@ -72,9 +84,6 @@ object PickerCardInk {
+         val name = card.names[card.marked]
+         words.textSize = PickerCardLayout.letters(words.measureText(name))
+         canvas.drawText(name, x, PickerCardLayout.NAME_BASELINE, words)
+-        for (i in 0 until count) {
+-            canvas.drawCircle(PickerCardLayout.dotX(i, count), PickerCardLayout.DOTS_Y, PickerCardLayout.DOT_R, fill(if (i == card.marked) GOLD else CELL))
+-        }
+         words.color = SOFT
+         words.typeface = Typeface.DEFAULT
+         words.textSize = PickerCardLayout.HINT_LETTERS
+@@ -82,10 +91,10 @@ object PickerCardInk {
+         return bitmap
+     }
+ 
+-    private fun disk(canvas: Canvas, entry: PickerEntry, x: Float, r: Float, plate: Int, ink: Int) {
+-        canvas.drawCircle(x, PickerCardLayout.ROW_Y, r, fill(plate))
++    private fun disk(canvas: Canvas, entry: PickerEntry, x: Float, y: Float, r: Float, plate: Int, ink: Int) {
++        canvas.drawCircle(x, y, r, fill(plate))
+         val side = r * 1.15f
+-        canvas.withTranslation(x - side / 2, PickerCardLayout.ROW_Y - side / 2) {
++        canvas.withTranslation(x - side / 2, y - side / 2) {
+             scale(side / GRID, side / GRID)
+             icon(this, entry, fill(ink), fill(plate))
+         }
+@@ -113,6 +122,17 @@ object PickerCardInk {
+             PickerEntry.ALL -> for (left in listOf(3f, 13.5f)) for (top in listOf(3f, 13.5f)) {
+                 canvas.drawRoundRect(RectF(left, top, left + 7.5f, top + 7.5f), 2f, 2f, ink)
+             }
++            PickerEntry.COMPASS -> {
++                canvas.drawCircle(12f, 12f, 11f, ink)
++                canvas.drawCircle(12f, 12f, 8.6f, hole)
++                canvas.drawPath(shape(16.8f to 7.2f, 13.6f to 13.6f, 7.2f to 16.8f, 10.4f to 10.4f), ink)
++            }
++            PickerEntry.CLOCK -> {
++                canvas.drawCircle(12f, 12f, 11f, ink)
++                canvas.drawCircle(12f, 12f, 8.6f, hole)
++                canvas.drawRect(RectF(10.9f, 5.6f, 13.1f, 13.1f), ink)
++                canvas.drawRect(RectF(10.9f, 10.9f, 17f, 13.1f), ink)
++            }
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/reau/app/video/TopCardInk.kt b/app/src/main/java/com/reau/app/video/TopCardInk.kt
+new file mode 100644
+index 00000000..a8e061c1
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/video/TopCardInk.kt
+@@ -0,0 +1,191 @@
++package com.reau.app.video
++
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.graphics.Paint
++import android.graphics.Path
++import android.graphics.RectF
++import android.graphics.Typeface
++import androidx.core.graphics.createBitmap
++import androidx.core.graphics.withTranslation
++import com.reau.app.dash.CameraCard
++import com.reau.app.dash.TopCard
++import com.reau.app.dash.TurnCard
++import com.reau.app.dash.TurnShape
++
++/** Where Cleo's top card goes: the turn, and under it the camera or the hint. As wide as the round glass is at its top edge; no Android class here. */
++object TopCardLayout {
++    const val WIDTH = 264
++    const val X = DashGlass.FRAME_W / 2 - WIDTH / 2
++    const val Y = 38
++    const val TURN_H = 62
++    const val PILL_H = 36
++    const val GAP = 6
++    const val TEXT_X = 68f
++    const val TEXT_MOST = WIDTH - TEXT_X - 14f
++
++    /** How far down the message card goes to leave the turn, and the camera when there is one, in sight. */
++    const val MESSAGE_DOWN = 38
++    const val MESSAGE_DOWN_CAMERA = 80
++
++    fun height(card: TopCard): Int {
++        val pill = card.camera != null || card.hint != null
++        return (if (card.turn != null) TURN_H else 0) + (if (pill) PILL_H else 0) + (if (pill && card.turn != null) GAP else 0)
++    }
++
++    fun messageDown(card: TopCard?): Int = when {
++        card == null || card.turn == null && card.camera == null -> 0
++        card.turn != null && card.camera != null -> MESSAGE_DOWN_CAMERA
++        else -> MESSAGE_DOWN
++    }
++}
++
++/** Cleo's top card as a picture for the compositor. Flat colours and big shapes: the dash gets it as video at a few frames a second. */
++object TopCardInk {
++    private const val PLATE = 0xF510211B.toInt()
++    private const val EDGE = 0xFF4C7363.toInt()
++    private const val WORDS = 0xFFF2F0E6.toInt()
++    private const val SOFT = 0xFFA9C2B5.toInt()
++    private const val ORANGE = 0xFFF2812E.toInt()
++    private const val RED = 0xFFD8322A.toInt()
++    private const val WHITE = 0xFFFFFFFF.toInt()
++    private const val DARK = 0xFF17201B.toInt()
++    private const val STROKE = 5.6f
++
++    /** Null when there is nothing to show. */
++    fun render(card: TopCard): Bitmap? {
++        val h = TopCardLayout.height(card)
++        if (h == 0) return null
++        val bitmap = createBitmap(TopCardLayout.WIDTH, h)
++        val canvas = Canvas(bitmap)
++        var y = 0f
++        card.turn?.let {
++            turn(canvas, it)
++            y = (TopCardLayout.TURN_H + TopCardLayout.GAP).toFloat()
++        }
++        val camera = card.camera
++        if (camera != null) camera(canvas, camera, y) else card.hint?.let { hint(canvas, it, y) }
++        return bitmap
++    }
++
++    private fun turn(canvas: Canvas, card: TurnCard) {
++        plate(canvas, RectF(0f, 0f, TopCardLayout.WIDTH.toFloat(), TopCardLayout.TURN_H.toFloat()), 18f, PLATE, EDGE)
++        canvas.withTranslation(12f, 9f) { arrow(this, card) }
++        // One line in the middle when there is no street or no distance; the distance over the street when there are both.
++        val lines = listOf(card.distance, card.road).filter { it.isNotEmpty() }
++        if (lines.size == 2) {
++            line(canvas, card.distance, 31f, 28f, WORDS)
++            line(canvas, card.road, 53f, 18f, SOFT)
++        } else {
++            lines.firstOrNull()?.let { line(canvas, it, 40f, 28f, WORDS) }
++        }
++    }
++
++    private fun line(canvas: Canvas, text: String, baseline: Float, size: Float, ink: Int) {
++        val paint = letters(size, ink)
++        MessageCardLayout.wrap(text, TopCardLayout.TEXT_MOST, 1) { paint.measureText(it) }.firstOrNull()
++            ?.let { canvas.drawText(it, TopCardLayout.TEXT_X, baseline, paint) }
++    }
++
++    private fun camera(canvas: Canvas, card: CameraCard, y: Float) {
++        val h = TopCardLayout.PILL_H.toFloat()
++        val words = letters(20f, WHITE)
++        val limit = card.limit
++        val text = card.distance
++        val w = 44f + words.measureText(text) + if (limit != null) 52f else 16f
++        val left = (TopCardLayout.WIDTH - w) / 2
++        plate(canvas, RectF(left, y, left + w, y + h), h / 2, if (card.fast) RED else PLATE, if (card.fast) WHITE else RED)
++        canvas.withTranslation(left + 13f, y + 9f) { lens(this) }
++        canvas.drawText(text, left + 44f, y + 25f, words)
++        if (limit == null) return
++        val x = left + w - 24f
++        canvas.drawCircle(x, y + h / 2, 17f, fill(WHITE))
++        canvas.drawCircle(x, y + h / 2, 14.5f, pen(RED, 4.5f))
++        val number = letters(if (limit > 99) 12f else 16f, DARK).apply { textAlign = Paint.Align.CENTER }
++        canvas.drawText("$limit", x, y + h / 2 + number.textSize * 0.36f, number)
++    }
++
++    private fun lens(canvas: Canvas) {
++        canvas.drawRoundRect(RectF(0f, 3f, 24f, 18f), 3f, 3f, fill(WHITE))
++        canvas.drawRoundRect(RectF(7f, 0f, 17f, 6f), 2f, 2f, fill(WHITE))
++        canvas.drawCircle(12f, 10.5f, 5f, fill(DARK))
++        canvas.drawCircle(12f, 10.5f, 2f, fill(WHITE))
++    }
++
++    private fun hint(canvas: Canvas, text: String, y: Float) {
++        val words = letters(17f, WORDS)
++        val shown = MessageCardLayout.wrap(text, TopCardLayout.WIDTH - 28f, 1) { words.measureText(it) }.firstOrNull() ?: return
++        val w = words.measureText(shown) + 28f
++        val left = (TopCardLayout.WIDTH - w) / 2
++        plate(canvas, RectF(left, y, left + w, y + TopCardLayout.PILL_H), TopCardLayout.PILL_H / 2f, PLATE, EDGE)
++        canvas.drawText(shown, left + 14f, y + 24f, words)
++    }
++
++    /** The arrow in a 44 by 44 box, drawn for the right; the left is its mirror. */
++    private fun arrow(canvas: Canvas, card: TurnCard) {
++        val pen = pen(ORANGE, STROKE)
++        val symmetric = card.shape in setOf(TurnShape.STRAIGHT, TurnShape.ARRIVE, TurnShape.FERRY, TurnShape.WAIT)
++        val save = canvas.save()
++        if (!card.right && !symmetric) canvas.scale(-1f, 1f, 22f, 22f)
++        when (card.shape) {
++            TurnShape.STRAIGHT -> stroke(canvas, pen, floatArrayOf(22f, 40f, 22f, 6f), floatArrayOf(11f, 17f, 22f, 6f, 33f, 17f))
++            TurnShape.SLIGHT -> stroke(canvas, pen, floatArrayOf(14f, 40f, 14f, 26f, 31f, 9f), floatArrayOf(17f, 8f, 32f, 8f, 32f, 23f))
++            TurnShape.TURN -> stroke(canvas, pen, floatArrayOf(12f, 40f, 12f, 16f, 37f, 16f), floatArrayOf(27f, 6f, 37f, 16f, 27f, 26f))
++            TurnShape.SHARP -> stroke(canvas, pen, floatArrayOf(13f, 40f, 13f, 8f, 34f, 31f), floatArrayOf(35f, 17f, 35f, 32f, 20f, 32f))
++            TurnShape.UTURN -> {
++                canvas.drawPath(Path().apply { moveTo(11f, 40f); lineTo(11f, 17f); arcTo(RectF(11f, 6f, 33f, 28f), 180f, 180f); lineTo(33f, 34f) }, pen)
++                stroke(canvas, pen, floatArrayOf(24f, 26f, 33f, 35f, 42f, 26f))
++            }
++            TurnShape.FORK -> {
++                stroke(canvas, pen(EDGE, STROKE), floatArrayOf(20f, 26f, 8f, 8f))
++                stroke(canvas, pen, floatArrayOf(20f, 41f, 20f, 26f, 34f, 9f), floatArrayOf(22f, 8f, 35f, 8f, 35f, 21f))
++            }
++            TurnShape.ROUNDABOUT -> {
++                canvas.drawCircle(22f, 24f, 13f, pen)
++                stroke(canvas, pen, floatArrayOf(31f, 15f, 41f, 5f), floatArrayOf(30f, 4f, 42f, 4f, 42f, 16f))
++            }
++            TurnShape.ARRIVE -> {
++                canvas.drawPath(Path().apply { moveTo(10f, 21f); lineTo(34f, 21f); lineTo(22f, 42f); close() }, fill(ORANGE))
++                canvas.drawCircle(22f, 16f, 13f, fill(ORANGE))
++                canvas.drawCircle(22f, 16f, 5f, fill(DARK))
++            }
++            TurnShape.FERRY -> {
++                canvas.drawPath(Path().apply { moveTo(5f, 25f); lineTo(39f, 25f); lineTo(33f, 36f); lineTo(11f, 36f); close() }, fill(ORANGE))
++                canvas.drawRect(RectF(14f, 12f, 30f, 22f), fill(ORANGE))
++            }
++            TurnShape.WAIT -> {
++                canvas.drawArc(RectF(8f, 8f, 36f, 36f), -60f, 290f, false, pen)
++                stroke(canvas, pen, floatArrayOf(29f, 2f, 30f, 12f, 20f, 13f))
++            }
++        }
++        canvas.restoreToCount(save)
++        // The number is not mirrored with its circle.
++        if (card.shape == TurnShape.ROUNDABOUT && card.exit > 0) {
++            canvas.drawText("${card.exit}", 22f, 30f, letters(16f, WORDS).apply { textAlign = Paint.Align.CENTER })
++        }
++    }
++
++    private fun stroke(canvas: Canvas, pen: Paint, vararg lines: FloatArray) = lines.forEach { line ->
++        canvas.drawPath(Path().apply { for (i in line.indices step 2) if (i == 0) moveTo(line[0], line[1]) else lineTo(line[i], line[i + 1]) }, pen)
++    }
++
++    private fun plate(canvas: Canvas, box: RectF, r: Float, ink: Int, edge: Int) {
++        canvas.drawRoundRect(box, r, r, fill(ink))
++        box.inset(1f, 1f)
++        canvas.drawRoundRect(box, r - 1f, r - 1f, pen(edge, 2f))
++    }
++
++    private fun letters(size: Float, ink: Int) = fill(ink).apply {
++        typeface = Typeface.DEFAULT_BOLD
++        textSize = size
++    }
++
++    private fun fill(ink: Int) = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink }
++
++    private fun pen(ink: Int, width: Float) = fill(ink).apply {
++        style = Paint.Style.STROKE
++        strokeWidth = width
++        strokeCap = Paint.Cap.ROUND
++        strokeJoin = Paint.Join.ROUND
++    }
++}
+diff --git a/app/src/main/res/values-es/strings_cleo.xml b/app/src/main/res/values-es/strings_cleo.xml
+index 2bf86fc8..65a6e753 100644
+--- a/app/src/main/res/values-es/strings_cleo.xml
++++ b/app/src/main/res/values-es/strings_cleo.xml
+@@ -17,4 +17,19 @@
+     <string name="cleo_chip_apps">Apps</string>
+     <string name="cleo_advanced">Avanzado</string>
+     <string name="cleo_advanced_sub">Llamadas, tema, lugares, idioma</string>
++    <string name="cleo_riding">Navegación</string>
++    <string name="turn_top_title">Giro arriba</string>
++    <string name="turn_top_sub">La próxima maniobra sale arriba y el mapa queda libre</string>
++    <string name="turn_top">Cleo dibuja la próxima maniobra en la parte de arriba y oculta la flecha grande del tablero. Con la flecha oculta, el tablero solo atiende el joystick en su modo multimedia: pulsa el centro una vez al encender la moto. Desde ahí, los lados acercan y alejan el mapa y abajo abre el menú. Si lo apagas, vuelve la flecha del tablero.</string>
++    <string name="joystick_wake">Centro: activar joystick</string>
++    <string name="cameras_title">Cámaras de velocidad</string>
++    <string name="cameras_sub">Avisa 500 m antes de las cámaras fijas del mapa</string>
++    <string name="cameras">Usa las cámaras fijas de OpenStreetMap (© sus colaboradores). Puede faltar alguna o sobrar otra, y no conoce los controles móviles: respeta siempre las señales. Necesita la ubicación encendida. Para descargarlas se pide una zona de unos 55 km a overpass-api.de, nunca tu lugar exacto, y se guardan 14 días en el teléfono.</string>
++    <string name="camera_in">Cámara %1$d m</string>
++    <string name="picker_compass">Brújula</string>
++    <string name="picker_clock">Reposo</string>
++    <string name="compass_altitude">altura</string>
++    <string name="compass_wait">Empieza a rodar</string>
++    <string-array name="compass_short"><item>N</item><item>NE</item><item>E</item><item>SE</item><item>S</item><item>SO</item><item>O</item><item>NO</item></string-array>
++    <string-array name="compass_long"><item>Norte</item><item>Noreste</item><item>Este</item><item>Sureste</item><item>Sur</item><item>Suroeste</item><item>Oeste</item><item>Noroeste</item></string-array>
+ </resources>
+diff --git a/app/src/main/res/values/strings_cleo.xml b/app/src/main/res/values/strings_cleo.xml
+index 2d44dff9..854958b9 100644
+--- a/app/src/main/res/values/strings_cleo.xml
++++ b/app/src/main/res/values/strings_cleo.xml
+@@ -18,4 +18,19 @@
+     <string name="cleo_chip_apps">Apps</string>
+     <string name="cleo_advanced">Advanced</string>
+     <string name="cleo_advanced_sub">Calls, themes, places, language</string>
++    <string name="cleo_riding">Navigation</string>
++    <string name="turn_top_title">Turn at the top</string>
++    <string name="turn_top_sub">The next turn shows at the top and the map stays clear</string>
++    <string name="turn_top">Cleo draws the next turn at the top and hides the big arrow of the dash. With the arrow hidden the dash only passes the joystick on in its media mode: press the centre once after the ignition. From there the sides zoom the map and down opens the menu. Off, the arrow of the dash comes back.</string>
++    <string name="joystick_wake">Centre: wake the joystick</string>
++    <string name="cameras_title">Speed cameras</string>
++    <string name="cameras_sub">Warns 500 m before the fixed cameras of the map</string>
++    <string name="cameras">Uses the fixed cameras of OpenStreetMap (© its contributors). Some may be missing or gone, and it does not know the mobile ones: always follow the signs. It needs the location on. To download them it asks overpass-api.de for an area of some 55 km, never your exact place, and keeps them on the phone for 14 days.</string>
++    <string name="camera_in">Camera %1$d m</string>
++    <string name="picker_compass">Compass</string>
++    <string name="picker_clock">Clock</string>
++    <string name="compass_altitude">altitude</string>
++    <string name="compass_wait">Start riding</string>
++    <string-array name="compass_short"><item>N</item><item>NE</item><item>E</item><item>SE</item><item>S</item><item>SW</item><item>W</item><item>NW</item></string-array>
++    <string-array name="compass_long"><item>North</item><item>North-east</item><item>East</item><item>South-east</item><item>South</item><item>South-west</item><item>West</item><item>North-west</item></string-array>
+ </resources>
+diff --git a/app/src/test/java/com/reau/app/cameras/SpeedCamerasTest.kt b/app/src/test/java/com/reau/app/cameras/SpeedCamerasTest.kt
+new file mode 100644
+index 00000000..f52b2557
+--- /dev/null
++++ b/app/src/test/java/com/reau/app/cameras/SpeedCamerasTest.kt
+@@ -0,0 +1,40 @@
++package com.reau.app.cameras
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class SpeedCamerasTest {
++    /** 0.001 degrees to the north are some 111 m. */
++    private val north = SpeedCamera(6.203, -75.57, 60)
++
++    @Test fun `the answer is read line by line and a bad one is left out`() {
++        val read = SpeedCameras.parse("6.2;-75.57;60\n6.3;-75.5;\n\nbad;line\n6.4;-75.4;35 mph\n")
++        assertEquals(listOf(SpeedCamera(6.2, -75.57, 60), SpeedCamera(6.3, -75.5, null), SpeedCamera(6.4, -75.4, 56)), read)
++        assertFalse(SpeedCameras.looksRight("<html>busy</html>"))
++        assertTrue(SpeedCameras.looksRight(""))
++    }
++
++    @Test fun `only the one in front and near is told`() {
++        assertEquals(333, SpeedCameras.ahead(6.2, -75.57, 0f, listOf(north))!!.metres)
++        assertEquals(333, SpeedCameras.ahead(6.2, -75.57, 350f, listOf(north))!!.metres)
++        assertNull(SpeedCameras.ahead(6.2, -75.57, 180f, listOf(north)))
++        assertNull(SpeedCameras.ahead(6.2, -75.57, 90f, listOf(north)))
++        assertNull(SpeedCameras.ahead(6.19, -75.57, 0f, listOf(north)))
++    }
++
++    @Test fun `the nearest goes first`() {
++        val nearer = north.copy(lat = 6.201)
++        assertEquals(nearer, SpeedCameras.ahead(6.2, -75.57, 0f, listOf(north, nearer))!!.camera)
++    }
++
++    @Test fun `only a square of the map is asked for`() {
++        val square = SpeedCameras.square(6.2442, -75.5812)
++        assertEquals("6.0_-76.0", square.key)
++        assertEquals(square, SpeedCameras.square(6.49, -75.51))
++        assertTrue(square.query(), "(5.9,-76.1,6.6,-75.4)" in square.query())
++        assertFalse("6.24" in square.query())
++    }
++}
+diff --git a/app/src/test/java/com/reau/app/dash/AppPickerTest.kt b/app/src/test/java/com/reau/app/dash/AppPickerTest.kt
+index 874df6c8..e8f80a44 100644
+--- a/app/src/test/java/com/reau/app/dash/AppPickerTest.kt
++++ b/app/src/test/java/com/reau/app/dash/AppPickerTest.kt
+@@ -7,7 +7,7 @@ import org.junit.Assert.assertNull
+ import org.junit.Test
+ 
+ class AppPickerTest {
+-    private val all = PickerEntry.entries.toList()
++    private val all = PickerEntry.decode("MAP-MUSIC-CALLS-ALL")
+     private val picker = AppPicker()
+ 
+     private fun press(control: Control?, at: Long, opens: Boolean = false, chosen: List<PickerEntry> = all, onMap: Boolean = false) =
+diff --git a/app/src/test/java/com/reau/app/dash/TurnCardsTest.kt b/app/src/test/java/com/reau/app/dash/TurnCardsTest.kt
+new file mode 100644
+index 00000000..978c4b2a
+--- /dev/null
++++ b/app/src/test/java/com/reau/app/dash/TurnCardsTest.kt
+@@ -0,0 +1,76 @@
++package com.reau.app.dash
++
++import com.reau.app.aa.JoystickBindings.Control
++import com.reau.app.dash.nav.DashManeuverGlyphs
++import com.reau.app.dash.protocol.DashCommands
++import com.reau.app.video.DashGlass
++import com.reau.app.video.TopCardLayout
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class TurnCardsTest {
++    private fun card(glyph: Int, dist: Int = 137) = TurnCards.of(glyph, dist, DashCommands.NAV_UNIT_METERS, " Calle 10 ", true)
++
++    @Test fun `a turn says its side, its distance and its street`() {
++        assertEquals(TurnCard(TurnShape.TURN, true, 0, "140 m", "Calle 10"), card(DashManeuverGlyphs.TURN_RIGHT))
++        assertEquals(TurnCard(TurnShape.TURN, false, 0, "90 m", "Calle 10"), card(DashManeuverGlyphs.TURN_LEFT, 90))
++        assertEquals("", card(DashManeuverGlyphs.RECALCULATING).distance)
++    }
++
++    @Test fun `every arrow the dash draws for a turn has a shape and a side`() {
++        val right = listOf(0x05, 0x07, 0x15, 0x17, 0x19, 0x1A, 0x1D, 0x1F, 0x21, 0x2D)
++        val left = listOf(0x06, 0x08, 0x14, 0x16, 0x18, 0x3D, 0x1E, 0x20, 0x22, 0x2E)
++        for (glyph in right) assertTrue("$glyph", card(glyph).right && card(glyph).shape != TurnShape.STRAIGHT)
++        for (glyph in left) assertTrue("$glyph", !card(glyph).right && card(glyph).shape != TurnShape.STRAIGHT)
++    }
++
++    @Test fun `a roundabout says its exit`() {
++        for (exit in listOf(0, 3, 9, 10, 19)) for (clockwise in listOf(true, false)) {
++            val told = card(DashManeuverGlyphs.roundabout(exit, clockwise))
++            assertEquals(TurnShape.ROUNDABOUT, told.shape)
++            assertEquals(exit, told.exit)
++            assertEquals(!clockwise, told.right)
++        }
++    }
++
++    @Test fun `distances as they are read`() {
++        assertEquals("2,3 km", TurnCards.distance(23, DashCommands.NAV_UNIT_KM_TENTHS, true))
++        assertEquals("2.3 mi", TurnCards.distance(23, DashCommands.NAV_UNIT_MILE_TENTHS, false))
++        assertEquals("2 km", TurnCards.distance(20, DashCommands.NAV_UNIT_KM_TENTHS, true))
++        assertEquals("12 km", TurnCards.distance(124, DashCommands.NAV_UNIT_KM_TENTHS, true))
++        assertEquals("300 ft", TurnCards.distance(300, DashCommands.NAV_UNIT_FEET, true))
++    }
++
++    @Test fun `the card's corners are inside the round glass`() {
++        for (x in listOf(TopCardLayout.X + 6.0, TopCardLayout.X + TopCardLayout.WIDTH - 6.0)) assertTrue(DashGlass.isVisible(x, TopCardLayout.Y + 6.0))
++    }
++
++    @Test fun `an own screen closes with the centre, up, back and a turn close by`() {
++        val screens = OwnScreens()
++        screens.open(PickerEntry.MUSIC)
++        assertNull(screens.up)
++        assertFalse(screens.press(Control.CENTER))
++        for (control in listOf(Control.CENTER, Control.UP, null)) {
++            screens.open(PickerEntry.CLOCK)
++            assertTrue(screens.press(Control.LEFT))
++            assertEquals(PickerEntry.CLOCK, screens.up)
++            assertTrue(screens.press(control))
++            assertNull(screens.up)
++        }
++        screens.open(PickerEntry.COMPASS)
++        screens.turnIn(null)
++        screens.turnIn(800)
++        assertEquals(PickerEntry.COMPASS, screens.up)
++        screens.turnIn(250)
++        assertNull(screens.up)
++    }
++
++    @Test fun `the heading goes to its point`() {
++        assertEquals(0, OwnScreens.heading(358.9f))
++        assertEquals(130, OwnScreens.heading(131f))
++        assertEquals(listOf(0, 0, 1, 3, 7, 0), listOf(0, 20, 45, 130, 315, 355).map(OwnScreens::point))
++    }
++}
+diff --git a/app/src/test/java/com/reau/app/garage/GarageTest.kt b/app/src/test/java/com/reau/app/garage/GarageTest.kt
+index d8f76872..7d6e5382 100644
+--- a/app/src/test/java/com/reau/app/garage/GarageTest.kt
++++ b/app/src/test/java/com/reau/app/garage/GarageTest.kt
+@@ -46,7 +46,7 @@ class GarageTest {
+     @Test fun `the picker's names fit in the card`() {
+         assertEquals(PickerCardLayout.NAME_LETTERS, PickerCardLayout.letters(100f), 0.01f)
+         assertEquals(PickerCardLayout.NAME_LETTERS / 2, PickerCardLayout.letters(2 * PickerCardLayout.NAME_MOST), 0.01f)
+-        assertEquals(3 to 1, PickerCardLayout.sides(0, 4))
+-        assertEquals(null to 0, PickerCardLayout.sides(1, 2))
++        assertEquals(listOf(4 to -2, 5 to -1, 0 to 0, 1 to 1, 2 to 2, 3 to 3), PickerCardLayout.slots(0, 6))
++        assertEquals(listOf(1 to 0, 0 to 1), PickerCardLayout.slots(1, 2))
+     }
+ }
+diff --git a/app/src/test/java/com/reau/app/settings/SettingsInUseTest.kt b/app/src/test/java/com/reau/app/settings/SettingsInUseTest.kt
+index 7cf1aabd..768876b6 100644
+--- a/app/src/test/java/com/reau/app/settings/SettingsInUseTest.kt
++++ b/app/src/test/java/com/reau/app/settings/SettingsInUseTest.kt
+@@ -32,7 +32,7 @@ class SettingsInUseTest {
+                 "speedFpsProfile=true navProfileMode=PESSIMISTA autoJoinWifi=true detailedLog=${com.reau.app.BuildConfig.DEBUG} rideLog=true useLocation=true " +
+                 "logKeepDays=${if (com.reau.app.BuildConfig.DEBUG) 0 else 30} noDashStopMinutes=20 resumeAfterKill=${com.reau.app.BuildConfig.DEBUG} quietReaction=${com.reau.app.BuildConfig.DEBUG} strongerVideo=${com.reau.app.BuildConfig.DEBUG} containBigFrames=${com.reau.app.BuildConfig.DEBUG} reactToStalledOutput=${com.reau.app.BuildConfig.DEBUG} googleHeadUnit=${com.reau.app.BuildConfig.DEBUG} tripperPod=false videoEncoder=PHONE " +
+                 "answerCalls=true phoneTouch=true dashMusic=true dashCaller=true aaNewProtocol=true " +
+-                "gemini=true joystickProfile=FULL actionEcho=true joystickLegend=false volumeCard=true callCard=true messageCard=false messageVoice=false messageFrom=ALL messageReply=false simpleMode=true mapSize=BALANCED mapOnlyZoom=true appPicker=true appPickerShows=MAP-MUSIC-CALLS-ALL clearAaFocus=true dashMask=true spokenAlerts=false " +
++                "gemini=true joystickProfile=FULL actionEcho=true joystickLegend=false volumeCard=true callCard=true messageCard=false messageVoice=false messageFrom=ALL messageReply=false simpleMode=true mapSize=BALANCED mapOnlyZoom=true appPicker=true appPickerShows=MAP-MUSIC-CALLS-ALL-COMPASS-CLOCK turnOnTop=true cameraAlerts=true clearAaFocus=true dashMask=true spokenAlerts=false " +
+                 "statsOverlay=false buttonOverlay=false fpsTestCard=false fpsTestCardFps=6 dashPhoneStatus=true dashAlbumArt=true maneuverRing=false dashWeather=true infoRing=true infoRingData=2047 infoRingCarousel=true infoRingSeconds=7 infoRingInPlace=false infoTitle=true webView=false webTouch=false webAudio=PHONE " +
+                 "videoFrame=528x304 lockMode=false",
+             SettingsInUse.line(REauSettings()),
