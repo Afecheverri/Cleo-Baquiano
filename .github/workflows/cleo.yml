@@ -37,6 +37,7 @@ jobs:
           git apply ../receta/baquiano-2.patch
           git apply ../receta/cleo.patch
           git apply ../receta/cleo-2.patch
+          git apply ../receta/cleo-3.patch
           # El boton se llama Conectar: los textos de ayuda en espanol dicen lo mismo.
           sed -i -E '/Encender (el|Baquiano|ahora|de)/!s/Encender/Conectar/g' app/src/main/res/values-es/strings.xml app/src/main/res/values-es/strings_grr450.xml
           bash scripts/dev/gradle_rede_ci.sh
@@ -74,7 +75,7 @@ jobs:
             --tests 'com.reau.app.video.MessageCardLayoutTest' --tests 'com.reau.app.video.CallCardLayoutTest' \
             --tests 'com.reau.app.dash.CallCardsTest' --tests 'com.reau.app.settings.SettingsInUseTest' \
             --tests 'com.reau.app.ui.UiStateTest' --tests 'com.reau.app.dash.AppPickerTest' --tests 'com.reau.app.dash.AppGridKeysTest' --tests 'com.reau.app.garage.GarageTest' \
-            --tests 'com.reau.app.settings.MapSizeTest' --tests 'com.reau.app.ui.SettingsByPanelTest' --tests 'com.reau.app.ui.components.BrandTitleTest'
+            --tests 'com.reau.app.settings.MapSizeTest' --tests 'com.reau.app.ui.SettingsByPanelTest' --tests 'com.reau.app.ui.components.BrandTitleTest' --tests 'com.reau.app.dash.TurnCardsTest' --tests 'com.reau.app.cameras.*'
 
       - name: Compilar el APK
         working-directory: reau
@@ -103,5 +104,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "cleo-$GITHUB_RUN_ID" Cleo-Baquiano.apk --latest --title "Cleo - Baquiano 1.2 (firma fija)" --target "$GITHUB_SHA" \
+          gh release create "cleo-$GITHUB_RUN_ID" Cleo-Baquiano.apk --latest --title "Cleo - Baquiano 1.3 (firma fija)" --target "$GITHUB_SHA" \
             --notes "Toca Cleo-Baquiano.apk, aqui abajo en Assets, para descargarlo. SHA-256: $(sha256sum Cleo-Baquiano.apk | cut -d' ' -f1)"
