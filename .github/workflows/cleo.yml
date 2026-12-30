@@ -54,6 +54,17 @@ jobs:
           gh run download "$antes" --name clave-de-firma --dir clave
           base64 -d < clave/FIRMA_B64.txt > "$HOME/.android/debug.keystore"
           base64 -w0 "$HOME/.android/debug.keystore" > FIRMA_B64.txt
+          # La clave se le indica a Gradle por su ruta: si la buscara el solo, podria crear otra y la app no se podria actualizar.
+          huella=$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | sed -n 's/.*SHA256: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')
+          if [ -z "$huella" ]; then echo "::error::La clave guardada no se puede leer."; exit 1; fi
+          echo "Huella de la clave: $huella"
+          {
+            echo "HUELLA=$huella"
+            echo "REAU_KEYSTORE=$HOME/.android/debug.keystore"
+            echo "REAU_KEY_ALIAS=androiddebugkey"
+            echo "REAU_KEYSTORE_PASSWORD=android"
+            echo "REAU_KEY_PASSWORD=android"
+          } >> "$GITHUB_ENV"
 
       - name: Pruebas de lo que se agrego
         working-directory: reau
@@ -68,13 +79,14 @@ jobs:
       - name: Compilar el APK
         working-directory: reau
         run: |
-          python3 -B scripts/dev/gradle_retry.py ./gradlew --console=plain --max-workers=2 :app:assembleRelease -PreauDebugSigned=true
+          python3 -B scripts/dev/gradle_retry.py ./gradlew --console=plain --max-workers=2 :app:assembleRelease
           cp app/build/outputs/apk/release/*.apk ../Cleo-Baquiano.apk
 
       - name: Revisar el APK
         run: |
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          "$tools/apksigner" verify --print-certs Cleo-Baquiano.apk
+          "$tools/apksigner" verify --print-certs Cleo-Baquiano.apk | tee certificado.txt
+          grep -q "SHA-256 digest: $HUELLA" certificado.txt || { echo "::error::La app no quedo firmada con la clave guardada."; exit 1; }
           "$tools/aapt2" dump badging Cleo-Baquiano.apk | grep "^package"
           "$tools/aapt2" dump badging Cleo-Baquiano.apk | grep -q "name='app.cleo.baquiano'"
 
@@ -91,5 +103,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "cleo-$GITHUB_RUN_ID" Cleo-Baquiano.apk --latest --title "Cleo - Baquiano 1.2" --target "$GITHUB_SHA" \
+          gh release create "cleo-$GITHUB_RUN_ID" Cleo-Baquiano.apk --latest --title "Cleo - Baquiano 1.2 (firma fija)" --target "$GITHUB_SHA" \
             --notes "Toca Cleo-Baquiano.apk, aqui abajo en Assets, para descargarlo. SHA-256: $(sha256sum Cleo-Baquiano.apk | cut -d' ' -f1)"
