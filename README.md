@@ -10,6 +10,8 @@ Creada por **Afecheverri**. Es una versión modificada y no oficial de [REau](ht
 2. Entra en la versión que dice **Latest**, baja hasta **Assets** y toca **Cleo-Baquiano.apk**.
 3. Instálala encima de la que tengas. Los ajustes se conservan.
 
+El paso a paso con imágenes está en el **[manual en PDF](Manual%20Cleo%20Baquiano.pdf)**.
+
 ## Usar
 
 1. Prende la moto y toca **Conectar**.
@@ -63,4 +65,6 @@ Cleo es gratis. Si te sirve, puedes [hacer una donación](DONAR.md).
 
 ## Para quien la modifique
 
-No borres `baquiano.patch`, `baquiano-2.patch` ni los `cleo*.patch`: la app se arma aplicándolos en orden. Tampoco borres las ejecuciones de **Actions**, porque ahí está la clave con la que se firma. Cada `cleo-N.patch` nuevo que se sube compila y publica una versión.
+El código completo de cada versión está en **Releases**, en **Codigo-fuente.zip**.
+
+Aquí la app se arma aplicando en orden `baquiano.patch`, `baquiano-2.patch` y los `cleo*.patch` sobre REau. Cada `cleo-N.patch` nuevo compila y publica una versión. Para hacer la tuya, usa otro nombre y tu propia clave de firma, en el secreto `FIRMA_B64`.
