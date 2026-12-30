@@ -1,0 +1,778 @@
+diff --git a/NOTICE b/NOTICE
+index 57f140d..310b990 100644
+--- a/NOTICE
++++ b/NOTICE
+@@ -5,4 +5,4 @@ Copyright (C) 2026 the REau author.
+ 
+-This is a MODIFIED version of REau (29/12/2026), named "Baquiano", not the official REau: it adds
+-the message cards, the app picker, the ride check, the places and the upkeep, and has its own name,
++This is a MODIFIED version of REau (29/12/2026), named "Cleo - Baquiano", not the official REau: it adds
++the message cards, the app picker, the ride check and the places, and has its own name,
+ icon, colours and application id. REau's source code: https://github.com/Murkiriel/reau
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index dab8811..389f10b 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -25,3 +25,3 @@ plugins {
+ val appVersionName = "0.5.0"
+-val releaseVersionCode = 1_000_000
++val releaseVersionCode = 1_010_000
+ val buildTimestamp: String = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yy.MM.dd-HH.mm"))
+@@ -78,5 +78,5 @@ android {
+         // This modified build is an app of its own: it installs beside the published REau.
+-        applicationId = "app.baquiano"
++        applicationId = "app.cleo.baquiano"
+         // The package the app is known by (the shortcut of the icon names it: res/xml/shortcuts.xml); the debug build below has its own.
+-        resValue("string", "reau_application_id", "app.baquiano")
++        resValue("string", "reau_application_id", "app.cleo.baquiano")
+         // API 29 is the real floor: the dash link is built on WifiNetworkSpecifier and
+@@ -86,3 +86,3 @@ android {
+         versionCode = releaseVersionCode
+-        versionName = "1.0"
++        versionName = "1.1"
+         buildConfigField("String", "GIT_COMMIT", "\"$buildGitCommit\"")
+diff --git a/app/src/main/java/com/reau/app/ui/CleoScreen.kt b/app/src/main/java/com/reau/app/ui/CleoScreen.kt
+new file mode 100644
+index 0000000..f1bd08f
+--- /dev/null
++++ b/app/src/main/java/com/reau/app/ui/CleoScreen.kt
+@@ -0,0 +1,452 @@
++@file:Suppress("TooManyFunctions", "LongParameterList") // one small function per part of the short screens
++
++package com.reau.app.ui
++
++import android.net.Uri
++import androidx.activity.compose.BackHandler
++import androidx.annotation.DrawableRes
++import androidx.compose.foundation.BorderStroke
++import androidx.compose.foundation.background
++import androidx.compose.foundation.border
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.ExperimentalLayoutApi
++import androidx.compose.foundation.layout.FlowRow
++import androidx.compose.foundation.layout.PaddingValues
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.heightIn
++import androidx.compose.foundation.layout.navigationBarsPadding
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.statusBarsPadding
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.selection.selectable
++import androidx.compose.foundation.selection.toggleable
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.Button
++import androidx.compose.material3.ButtonDefaults
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.LocalContentColor
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Snackbar
++import androidx.compose.material3.SnackbarHost
++import androidx.compose.material3.SnackbarHostState
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.saveable.rememberSaveable
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.platform.testTag
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.semantics.Role
++import androidx.compose.ui.semantics.heading
++import androidx.compose.ui.semantics.semantics
++import androidx.compose.ui.text.style.TextAlign
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import com.reau.app.R
++import com.reau.app.dash.PickerEntry
++import com.reau.app.garage.GarageStore
++import com.reau.app.garage.MapApp
++import com.reau.app.garage.PlaceLinks
++import com.reau.app.garage.QuickPlace
++import com.reau.app.messages.MessageAccess
++import com.reau.app.service.Phase
++import com.reau.app.settings.REauSettings
++import com.reau.app.ui.components.BrandIcon
++import com.reau.app.ui.components.BrandName
++import com.reau.app.ui.components.MsIcon
++import com.reau.app.ui.components.NavRow
++import com.reau.app.ui.components.SettingsGroup
++import com.reau.app.ui.components.hairline
++import java.text.DateFormat
++import java.util.Date
++import kotlinx.coroutines.launch
++
++// The short screens of Cleo - Baquiano: one big button and the places, the motorcycle, and the few settings of every day.
++// They only draw: what connects to the dash and to Android Auto is the same as in the full screen (MainScreen.kt).
++
++/** The three tabs at the foot. The settings are a screen of their own, so that tab opens it. */
++enum class CleoTab(val title: Int) { HOME(R.string.cleo_tab_home), BIKE(R.string.cleo_tab_bike), SETTINGS(R.string.action_settings) }
++
++/** The tab the main screen is at; kept here because the settings, another screen, also send the rider to one of them. */
++object CleoNow {
++    var tab by mutableStateOf(CleoTab.HOME)
++}
++
++private val CardShape = RoundedCornerShape(20.dp)
++private val PillShape = RoundedCornerShape(24.dp)
++
++/** The main screen while the simple mode is on. [elapsed] is read only where the time is drawn. */
++@Composable
++internal fun CleoScreen(
++    state: MainUiState,
++    onToggle: () -> Unit,
++    onOpenAndroidAutoSettings: () -> Unit,
++    onOpenSettings: () -> Unit,
++    extras: MainExtras,
++    elapsed: () -> String?,
++) {
++    val snackbar = remember { SnackbarHostState() }
++    val scope = rememberCoroutineScope()
++    val say: (String) -> Unit = { text -> scope.launch { snackbar.showSnackbar(text) } }
++    val tab = CleoNow.tab
++    BackHandler(enabled = tab == CleoTab.BIKE) { CleoNow.tab = CleoTab.HOME }
++    Column(Modifier.fillMaxSize()) {
++        CleoBar(extras)
++        Box(Modifier.fillMaxWidth().weight(1f)) {
++            if (tab == CleoTab.BIKE) {
++                BikeTab(state, onOpenAndroidAutoSettings, onOpenSettings, extras, say)
++            } else {
++                HomeTab(state, onToggle, onOpenAndroidAutoSettings, extras, elapsed, say)
++            }
++            SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter)) {
++                Snackbar(it, Modifier.testTag("snackbar"), shape = MaterialTheme.shapes.small)
++            }
++        }
++        CleoTabs(tab) { if (it == CleoTab.SETTINGS) onOpenSettings() else CleoNow.tab = it }
++    }
++}
++
++/** The mark, the name and the way to the help. */
++@Composable
++private fun CleoBar(extras: MainExtras) {
++    val colors = MaterialTheme.colorScheme
++    Row(
++        Modifier.fillMaxWidth().statusBarsPadding().padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 4.dp).testTag("top_bar"),
++        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
++    ) {
++        BrandIcon(34.dp)
++        BrandName(26.sp, ink = colors.onSurface)
++        Text(
++            stringResource(R.string.cleo_surname), color = colors.onSurfaceVariant, modifier = Modifier.weight(1f), maxLines = 1,
++            style = MaterialTheme.typography.titleLarge,
++        )
++        IconButton(extras.onOpenHelp, Modifier.size(48.dp).testTag("open_help")) {
++            MsIcon(R.drawable.ic_ms_help, 24.dp, colors.onSurfaceVariant, description = stringResource(R.string.help_title))
++        }
++    }
++}
++
++/** The tabs at the foot, the same on the settings' screen. */
++@Composable
++internal fun CleoTabs(now: CleoTab, onTab: (CleoTab) -> Unit) {
++    val colors = MaterialTheme.colorScheme
++    Row(Modifier.fillMaxWidth().background(colors.surfaceContainer).navigationBarsPadding()) {
++        for (tab in CleoTab.entries) {
++            val on = tab == now
++            Box(
++                Modifier.weight(1f).heightIn(min = 64.dp).selectable(on, role = Role.Tab) { onTab(tab) }.testTag("tab_${tab.name}"),
++                contentAlignment = Alignment.Center,
++            ) {
++                Text(
++                    stringResource(tab.title), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
++                    color = if (on) accentText() else colors.onSurfaceVariant,
++                )
++            }
++        }
++    }
++}
++
++/** The brand's orange as text: only on the dark theme, where it reads; the text's own colour on the light one. */
++@Composable
++private fun accentText() = if (com.reau.app.ui.theme.LocalREauDark.current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
++
++@Composable
++private fun HomeTab(
++    state: MainUiState, onToggle: () -> Unit, onOpenAndroidAutoSettings: () -> Unit, extras: MainExtras, elapsed: () -> String?, say: (String) -> Unit,
++) {
++    val p = state.projection
++    val stopped = p.phase == Phase.STOPPED && !p.stopping
++    Column(
++        Modifier.fillMaxSize().testTag("main_scroll").verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
++        verticalArrangement = Arrangement.spacedBy(16.dp),
++    ) {
++        CleoWarnings(state, stopped, onOpenAndroidAutoSettings, extras)
++        // The guide of the first use goes before the button: the button cannot work until the guide is done.
++        if (stopped && extras.firstStepsShown) RideCheckCard(state, extras, onOpenAndroidAutoSettings)
++        BigButton(p.phase != Phase.STOPPED, p.stopping, onToggle, Modifier.align(Alignment.CenterHorizontally).padding(vertical = 12.dp))
++        Status(state, elapsed)
++        if (p.phase == Phase.RUNNING) ModeButtons(p, state.lockModeOn, extras)
++        if (stopped && !extras.firstStepsShown) RideCheckCard(state, extras, onOpenAndroidAutoSettings, onlyMissing = true)
++        GoTo(say)
++        if (extras.whatsNewShown) WhatsNewCard(extras.onSeeWhatsNew, extras.onDismissWhatsNew)
++        extras.updateCard?.let { UpdateAvailableCard(it, extras.onDismissUpdate) }
++    }
++}
++
++/** The same warnings as the full screen's, less what the check before a ride says by itself while stopped. */
++@Composable
++private fun CleoWarnings(state: MainUiState, stopped: Boolean, onOpenAndroidAutoSettings: () -> Unit, extras: MainExtras) {
++    val p = state.projection
++    val warnings = WallpaperProblemText.warnings(state.wallpaperProblem) +
++        MainLook.warnings(p, state.battery, state.vpnHoldsREau, state.locationOff, state.wifiRadioOff, state.podInUse) +
++        MainLook.alertWarnings(state.alertLevel) +
++        MainLook.systemClosedWarnings(state.systemClosedAtMs != null) +
++        MainLook.keepAliveWarnings(state.keepAliveDue, state.systemClosedAtMs != null)
++    for (warning in warnings) if (!stopped || warning !in RideCheck.SAID_BY_THE_CHECK) Warning(warning, state, onOpenAndroidAutoSettings, extras)
++}
++
++/** Connect and turn off: the one thing done at every ride. */
++@Composable
++private fun BigButton(on: Boolean, stopping: Boolean, onToggle: () -> Unit, modifier: Modifier) {
++    val colors = MaterialTheme.colorScheme
++    val label = if (stopping) R.string.action_stopping else if (on) R.string.action_stop else R.string.cleo_connect
++    Button(
++        onToggle, modifier.size(208.dp).testTag("toggle"), enabled = !stopping, shape = CircleShape,
++        contentPadding = PaddingValues(12.dp),
++        border = BorderStroke(10.dp, if (on) colors.primary else colors.surfaceContainerHighest),
++        colors = ButtonDefaults.buttonColors(
++            containerColor = if (on) colors.background else colors.primary, contentColor = if (on) colors.onBackground else colors.onPrimary,
++        ),
++    ) {
++        Text(stringResource(label), style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
++    }
++}
++
++@Composable
++private fun Status(state: MainUiState, elapsed: () -> String?) {
++    val p = state.projection
++    val colors = MaterialTheme.colorScheme
++    val stopped = p.phase == Phase.STOPPED && !p.stopping
++    val sub = rememberSub(p, state)
++    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
++        Text(
++            headlineText(p), style = MaterialTheme.typography.titleLarge, color = colors.onSurface, textAlign = TextAlign.Center,
++            modifier = Modifier.testTag("headline"),
++        )
++        val line = sub()
++        val text = if (line.isEmpty() && stopped) stringResource(R.string.cleo_how) else line
++        if (text.isNotEmpty()) Text(text, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
++        elapsed()?.let { Text(it, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant, modifier = Modifier.testTag("elapsed")) }
++    }
++}
++
++/** Which app, then where: one tap opens it on the way there. */
++@Composable
++private fun GoTo(say: (String) -> Unit) {
++    val context = LocalContext.current
++    val store = remember { GarageStore(context) }
++    var app by remember { mutableStateOf(store.mapApp) }
++    val noAddress = stringResource(R.string.place_no_address)
++    val noApp = stringResource(R.string.place_no_app)
++    val fuel = stringResource(R.string.place_fuel_words)
++    val go: (QuickPlace) -> Unit = { place ->
++        val link = PlaceLinks.of(app, place, store.address(place), fuel) { Uri.encode(it) }
++        if (link == null) say(noAddress) else if (!store.open(context, link, app)) say(noApp)
++    }
++    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
++        Title(R.string.cleo_go_with)
++        Row(Modifier.fillMaxWidth().cleoCard().padding(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++            for (each in MapApp.entries) {
++                val name = if (each == MapApp.WAZE) R.string.places_waze else R.string.places_google
++                Choice(stringResource(name), each == app, "go_${each.name}", Modifier.weight(1f)) {
++                    app = each
++                    store.mapApp = each
++                }
++            }
++        }
++        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
++            Place(R.string.place_home, R.drawable.ic_cleo_home, "place_home", Modifier.weight(1f)) { go(QuickPlace.HOME) }
++            Place(R.string.place_work, R.drawable.ic_cleo_work, "place_work", Modifier.weight(1f)) { go(QuickPlace.WORK) }
++            Place(R.string.cleo_fuel, R.drawable.ic_ms_local_gas_station, "place_fuel", Modifier.weight(1f)) { go(QuickPlace.FUEL) }
++        }
++    }
++}
++
++@Composable
++private fun Choice(text: String, on: Boolean, tag: String, modifier: Modifier, onClick: () -> Unit) {
++    val colors = MaterialTheme.colorScheme
++    val shape = RoundedCornerShape(14.dp)
++    Box(
++        modifier.heightIn(min = 50.dp).clip(shape).background(if (on) colors.inverseSurface else colors.surfaceContainer)
++            .selectable(on, role = Role.RadioButton, onClick = onClick).padding(horizontal = 8.dp).testTag(tag),
++        contentAlignment = Alignment.Center,
++    ) {
++        Text(text, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center, color = if (on) colors.inverseOnSurface else colors.onSurface)
++    }
++}
++
++@Composable
++private fun Place(name: Int, @DrawableRes icon: Int, tag: String, modifier: Modifier, onClick: () -> Unit) {
++    val colors = MaterialTheme.colorScheme
++    Column(
++        modifier.heightIn(min = 92.dp).cleoCard().clickable(role = Role.Button, onClick = onClick).padding(horizontal = 6.dp, vertical = 14.dp).testTag(tag),
++        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
++    ) {
++        MsIcon(icon, 30.dp, accentText())
++        Text(stringResource(name), style = MaterialTheme.typography.titleMedium, color = colors.onSurface, textAlign = TextAlign.Center)
++    }
++}
++
++@Composable
++private fun BikeTab(
++    state: MainUiState, onOpenAndroidAutoSettings: () -> Unit, onOpenSettings: () -> Unit, extras: MainExtras, say: (String) -> Unit,
++) {
++    val p = state.projection
++    var more by rememberSaveable { mutableStateOf(false) }
++    Column(
++        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
++        verticalArrangement = Arrangement.spacedBy(16.dp),
++    ) {
++        Text(
++            stringResource(R.string.cleo_bike_title), style = MaterialTheme.typography.headlineLarge, color = MaterialTheme.colorScheme.onSurface,
++            modifier = Modifier.semantics { heading() },
++        )
++        ParkedCard(say)
++        if (p.phase == Phase.STOPPED && !p.stopping && !extras.firstStepsShown) RideCheckCard(state, extras, onOpenAndroidAutoSettings)
++        SettingsGroup(null, null, listOf({
++            NavRow(
++                stringResource(if (more) R.string.simple_less else R.string.simple_more), { more = !more }, "simple_more", stringResource(R.string.simple_more_sub),
++                if (more) R.drawable.ic_ms_expand_less else R.drawable.ic_ms_expand_more,
++            )
++        }))
++        if (more) {
++            ModeButtons(p, state.lockModeOn, extras)
++            Shortcuts(state, onOpenAndroidAutoSettings, onOpenSettings, extras, say)
++        }
++        FootLines(state)
++    }
++}
++
++/** Where the motorcycle was left, with the way there, and keeping the place now. */
++@Composable
++private fun ParkedCard(say: (String) -> Unit) {
++    val context = LocalContext.current
++    val store = remember { GarageStore(context) }
++    var parked by remember { mutableStateOf(store.parked) }
++    val noBike = stringResource(R.string.place_no_bike)
++    val noApp = stringResource(R.string.place_no_app)
++    val kept = stringResource(R.string.place_kept)
++    val notKept = stringResource(R.string.place_not_kept)
++    val label = stringResource(R.string.place_bike)
++    val at = parked?.let { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it.atMs)) }
++    Column(Modifier.fillMaxWidth().cleoCard().padding(20.dp).testTag("place_parked"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
++        Column {
++            Title(R.string.cleo_parked)
++            Text(at ?: noBike, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
++        }
++        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
++            Pill(stringResource(R.string.cleo_see_place), true, "place_bike") {
++                // Read again: the ride that ended since this was drawn kept a newer one.
++                val now = store.parked
++                parked = now
++                if (now == null) say(noBike) else if (!store.open(context, now.link(Uri.encode(label)))) say(noApp)
++            }
++            Pill(stringResource(R.string.place_park_now), false, "place_park_now") {
++                val done = store.park()
++                parked = store.parked
++                say(if (done) kept else notKept)
++            }
++        }
++    }
++}
++
++@Composable
++private fun Pill(text: String, main: Boolean, tag: String, onClick: () -> Unit) {
++    val colors = MaterialTheme.colorScheme
++    Button(
++        onClick, Modifier.heightIn(min = 48.dp).testTag(tag), shape = PillShape,
++        border = if (main) null else BorderStroke(1.dp, hairline(0.5f)),
++        colors = ButtonDefaults.buttonColors(containerColor = if (main) colors.primary else colors.background, contentColor = if (main) colors.onPrimary else colors.onSurface),
++    ) {
++        Text(text, style = MaterialTheme.typography.titleMedium, color = LocalContentColor.current)
++    }
++}
++
++@Composable
++private fun Title(text: Int) {
++    Text(
++        stringResource(text), style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp, lineHeight = 22.sp), color = MaterialTheme.colorScheme.onSurface,
++        modifier = Modifier.semantics { heading() },
++    )
++}
++
++@Composable
++private fun Modifier.cleoCard(): Modifier =
++    clip(CardShape).background(MaterialTheme.colorScheme.surfaceContainer).border(1.dp, hairline(0.12f), CardShape)
++
++/** The settings of every day: what the joystick's list shows and the messages. The size of the map is its own group. */
++@OptIn(ExperimentalLayoutApi::class)
++@Composable
++internal fun CleoSettings(s: REauSettings, change: (REauSettings) -> Unit) {
++    val context = LocalContext.current
++    val chosen = if (s.appPicker) PickerEntry.decode(s.appPickerShows) else emptyList()
++    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
++        Title(R.string.cleo_on_dash)
++        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
++            for (entry in PickerEntry.entries) {
++                Chip(stringResource(entry.chip), entry in chosen, "chip_${entry.name}") { on ->
++                    val next = if (on) chosen + entry else chosen - entry
++                    change(s.copy(appPicker = next.isNotEmpty(), appPickerShows = PickerEntry.encode(next)))
++                }
++            }
++            Chip(stringResource(R.string.group_messages), s.messageCard, "chip_MESSAGES") { on ->
++                change(s.copy(messageCard = on))
++                if (on && !MessageAccess.allowed(context)) MessageAccess.open(context)
++            }
++        }
++    }
++    if (s.messageCard) {
++        SettingsGroup(null, stringResource(R.string.group_messages), listOf(
++            {
++                SettingSwitch(R.string.message_voice_title, R.string.message_voice_sub, R.string.message_voice, s.messageVoice, "cleo_voice") {
++                    change(s.copy(messageVoice = it))
++                }
++            },
++            {
++                SettingSwitch(R.string.message_reply_title, R.string.message_reply_sub, R.string.message_reply, s.messageReply, "cleo_reply") {
++                    change(s.copy(messageReply = it))
++                }
++            },
++        ))
++    }
++    MapViewGroup(s, change)
++}
++
++private val PickerEntry.chip: Int
++    get() = when (this) {
++        PickerEntry.MAP -> R.string.cleo_chip_map
++        PickerEntry.MUSIC -> R.string.cleo_chip_music
++        PickerEntry.CALLS -> R.string.cleo_chip_calls
++        PickerEntry.ALL -> R.string.cleo_chip_apps
++    }
++
++@Composable
++private fun Chip(text: String, on: Boolean, tag: String, onChange: (Boolean) -> Unit) {
++    val colors = MaterialTheme.colorScheme
++    Box(
++        Modifier.heightIn(min = 48.dp).clip(PillShape).background(if (on) colors.primary else colors.background)
++            .border(2.dp, if (on) colors.primary else hairline(0.5f), PillShape)
++            .toggleable(on, role = Role.Checkbox, onValueChange = onChange).padding(horizontal = 20.dp, vertical = 12.dp).testTag(tag),
++        contentAlignment = Alignment.Center,
++    ) {
++        Text(text, style = MaterialTheme.typography.titleMedium, color = if (on) colors.onPrimary else colors.onSurfaceVariant)
++    }
++}
++
++/** Everything else, folded behind one line. */
++@Composable
++internal fun CleoAdvanced(content: @Composable () -> Unit) {
++    var open by rememberSaveable { mutableStateOf(false) }
++    SettingsGroup(null, null, listOf({
++        NavRow(
++            stringResource(R.string.cleo_advanced), { open = !open }, "cleo_advanced", stringResource(R.string.cleo_advanced_sub),
++            if (open) R.drawable.ic_ms_expand_less else R.drawable.ic_ms_expand_more,
++        )
++    }))
++    if (open) content()
++}
+diff --git a/app/src/main/java/com/reau/app/ui/MainScreen.kt b/app/src/main/java/com/reau/app/ui/MainScreen.kt
+index bfb5dd0..4ffaa0f 100644
+--- a/app/src/main/java/com/reau/app/ui/MainScreen.kt
++++ b/app/src/main/java/com/reau/app/ui/MainScreen.kt
+@@ -24,3 +24,2 @@ import androidx.compose.runtime.LongState
+ import androidx.compose.runtime.mutableLongStateOf
+-import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.remember
+@@ -28,4 +27,2 @@ import androidx.compose.runtime.rememberCoroutineScope
+ import androidx.compose.runtime.getValue
+-import androidx.compose.runtime.saveable.rememberSaveable
+-import androidx.compose.runtime.setValue
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+@@ -87,2 +84,9 @@ fun MainScreen(
+     val p = state.projection
++    if (state.simple && !PodLook.podSide(p, state.podInUse)) {
++        AppTheme {
++            CleoScreen(state, onToggle, onOpenAndroidAutoSettings, onOpenSettings, extras, rememberElapsed(p, state.startedAtMs, clock))
++            if (extras.whatsNewSheet) WhatsNewSheet(extras.onCloseWhatsNew)
++        }
++        return
++    }
+     val snackbar = remember { SnackbarHostState() }
+@@ -113,10 +117,5 @@ fun MainScreen(
+                         MainLook.keepAliveWarnings(state.keepAliveDue, state.systemClosedAtMs != null)
+-                    // The simple screen (never the pod's): the check says some of the warnings itself while REau is stopped.
+-                    val simple = state.simple && !PodLook.podSide(p, state.podInUse)
+-                    val checking = simple && p.phase == Phase.STOPPED && !p.stopping
+-                    for (warning in warnings) if (!checking || warning !in RideCheck.SAID_BY_THE_CHECK) Warning(warning, state, onOpenAndroidAutoSettings, extras)
++                    for (warning in warnings) Warning(warning, state, onOpenAndroidAutoSettings, extras)
+                     if (p.podMode && p.phase == Phase.RUNNING) PodFallbackWarning()
+-                    if (checking) UpkeepNotice(onOpenSettings)
+-                    if (checking) RideCheckCard(state, extras, onOpenAndroidAutoSettings)
+-                    if (extras.firstStepsShown && !simple) FirstStepsCard(extras.onDismissFirstSteps, PodLook.podSide(p, state.podInUse))
++                    if (extras.firstStepsShown) FirstStepsCard(extras.onDismissFirstSteps, PodLook.podSide(p, state.podInUse))
+                     if (extras.whatsNewShown) WhatsNewCard(extras.onSeeWhatsNew, extras.onDismissWhatsNew)
+@@ -135,10 +134,5 @@ fun MainScreen(
+                     ModeButtons(p, state.lockModeOn, extras, PodLook.podSide(p, state.podInUse))
+-                    var more by rememberSaveable { mutableStateOf(false) }
+-                    if (simple) QuickPlacesGroup(say)
+-                    if (simple) SimpleShortcuts(onOpenSettings, more) { more = !more }
+-                    if (!simple || more) {
+-                        GroupLabel(null, stringResource(R.string.shortcuts_label))
+-                        Shortcuts(state, onOpenAndroidAutoSettings, onOpenSettings, extras, say)
+-                        FootLines(state)
+-                    }
++                    GroupLabel(null, stringResource(R.string.shortcuts_label))
++                    Shortcuts(state, onOpenAndroidAutoSettings, onOpenSettings, extras, say)
++                    FootLines(state)
+                 }
+@@ -209,3 +203,3 @@ internal fun cardText(name: String?): String =
+ @Composable
+-private fun headlineText(p: Projection): String {
++internal fun headlineText(p: Projection): String {
+     val route by com.reau.app.pod.PodRouteNow.route.collectAsStateWithLifecycle()
+@@ -219,3 +213,3 @@ private fun headlineText(p: Projection): String {
+ @Composable
+-private fun rememberSub(p: Projection, state: MainUiState): () -> String {
++internal fun rememberSub(p: Projection, state: MainUiState): () -> String {
+     val pod = PodLook.podSide(p, state.podInUse)
+diff --git a/app/src/main/java/com/reau/app/ui/RideCheckCard.kt b/app/src/main/java/com/reau/app/ui/RideCheckCard.kt
+index 5d37b5a..c2af409 100644
+--- a/app/src/main/java/com/reau/app/ui/RideCheckCard.kt
++++ b/app/src/main/java/com/reau/app/ui/RideCheckCard.kt
+@@ -49,5 +49,6 @@ private const val LOOK_MS = 1_500L
+  * before a ride with a "Fix" on each line that needs it. Both read the phone again every moment, so coming back from Android's settings turns the line green by itself.
++ * With [onlyMissing] the check shows only what a ride needs and is known to be missing, and nothing when nothing is.
+  */
+ @Composable
+-internal fun RideCheckCard(state: MainUiState, extras: MainExtras, onOpenAndroidAutoSettings: () -> Unit) {
++internal fun RideCheckCard(state: MainUiState, extras: MainExtras, onOpenAndroidAutoSettings: () -> Unit, onlyMissing: Boolean = false) {
+     val context = LocalContext.current
+@@ -84,3 +85,6 @@ internal fun RideCheckCard(state: MainUiState, extras: MainExtras, onOpenAndroid
+     }
+-    if (extras.firstStepsShown) Guide(lines, fix, extras.onDismissFirstSteps) else Check(lines, fix)
++    if (extras.firstStepsShown) Guide(lines, fix, extras.onDismissFirstSteps) else {
++        val shown = if (onlyMissing) lines.filter { it.item.needed && it.good == false } else lines
++        if (shown.isNotEmpty()) Check(shown, fix)
++    }
+ }
+diff --git a/app/src/main/java/com/reau/app/ui/SettingsScreen.kt b/app/src/main/java/com/reau/app/ui/SettingsScreen.kt
+index b7b277d..4e5a2f2 100644
+--- a/app/src/main/java/com/reau/app/ui/SettingsScreen.kt
++++ b/app/src/main/java/com/reau/app/ui/SettingsScreen.kt
+@@ -89,3 +89,3 @@ fun SettingsScreen(
+                     val simple = settings.simpleMode && !pod
+-                    if (!pod) {
++                    if (!pod && !simple) {
+                         SimpleModeGroup(settings, change)
+@@ -96,7 +96,12 @@ fun SettingsScreen(
+                     if (simple) {
+-                        EverydayGroup(settings, change)
+-                        MapGroup(settings, change)
+-                        PlacesGroup()
+-                        UpkeepGroup()
+-                        LanguageGroup(actions.onLanguage)
++                        CleoSettings(settings, change)
++                        CleoAdvanced {
++                            ScreensGroup(settings, change)
++                            MessagesGroup(settings, change)
++                            EverydayGroup(settings, change)
++                            MapGroup(settings, change)
++                            PlacesGroup()
++                            LanguageGroup(actions.onLanguage)
++                            SimpleModeGroup(settings, change)
++                        }
+                     }
+@@ -128,2 +133,10 @@ fun SettingsScreen(
+             }
++            if (settings.simpleMode && !pod) {
++                CleoTabs(CleoTab.SETTINGS) { tab ->
++                    if (tab != CleoTab.SETTINGS) {
++                        CleoNow.tab = tab
++                        actions.onBack()
++                    }
++                }
++            }
+         }
+diff --git a/app/src/main/java/com/reau/app/ui/components/TopBar.kt b/app/src/main/java/com/reau/app/ui/components/TopBar.kt
+index 6daaff0..3fb8be1 100644
+--- a/app/src/main/java/com/reau/app/ui/components/TopBar.kt
++++ b/app/src/main/java/com/reau/app/ui/components/TopBar.kt
+@@ -34,2 +34,3 @@ import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.graphics.Path
++import androidx.compose.ui.graphics.drawscope.Stroke
+ import androidx.compose.ui.graphics.drawscope.withTransform
+@@ -206,4 +207,4 @@ private const val BRAND = "Baquiano"
+ private class BrandMark(
+-    val hills: Path = path("M28,71 L46,40 L56,56 L63,46 L80,71 Z"),
+-    val sun: Path = path("M63,36 A5,5 0 1,1 73,36 A5,5 0 1,1 63,36 Z"),
++    val ring: Path = path("M60.7,28.9 A26,26 0 1,0 79.1,60.7"),
++    val needle: Path = path("M84.3,36.5 L57.2,59.6 L42,61 L50.8,48.4 Z"),
+ )
+@@ -212,3 +213,3 @@ private fun path(data: String): Path = PathParser().parsePathString(data).toPath
+ 
+-/** The launcher icon's drawing without its plate: the hills in [ink] and the sun in [brandGold]. [height] is its height; it is 52/40 as wide (the drawing's own box). */
++/** The launcher icon's drawing without its plate: the C in [brandGold] and the needle in [ink]. [height] is its height and its width. */
+ @Composable
+@@ -220,12 +221,12 @@ fun BrandIcon(
+ ) {
+-    val sun = brandGold()
++    val gold = brandGold()
+     val mark = remember { BrandMark() }
+-    Canvas(modifier.size(width = height * 52f / 40f, height = height).testTag(tag)) {
+-        val k = size.height / 40f
++    Canvas(modifier.size(height).testTag(tag)) {
++        val k = size.height / 64f
+         withTransform({
+             scale(k, k, Offset.Zero)
+-            translate(-28f, -31f)
++            translate(-22f, -22f)
+         }) {
+-            drawPath(mark.hills, ink)
+-            drawPath(mark.sun, sun)
++            drawPath(mark.ring, gold, style = Stroke(12f))
++            drawPath(mark.needle, ink)
+         }
+diff --git a/app/src/main/res/drawable/ic_cleo_home.xml b/app/src/main/res/drawable/ic_cleo_home.xml
+new file mode 100644
+index 0000000..493bf56
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_cleo_home.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp" android:height="24dp"
++    android:viewportWidth="30" android:viewportHeight="30">
++    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="3" android:strokeLineJoin="round" android:pathData="M4,14 L15,4 L26,14 M7,12 V26 H23 V12"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_cleo_work.xml b/app/src/main/res/drawable/ic_cleo_work.xml
+new file mode 100644
+index 0000000..78df355
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_cleo_work.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp" android:height="24dp"
++    android:viewportWidth="30" android:viewportHeight="30">
++    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="3" android:strokeLineJoin="round" android:pathData="M4,10 H26 V25 H4 Z M11,10 V5 H19 V10 M4,17 H26"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_launcher_foreground.xml b/app/src/main/res/drawable/ic_launcher_foreground.xml
+index 4844c2c..ccac97c 100644
+--- a/app/src/main/res/drawable/ic_launcher_foreground.xml
++++ b/app/src/main/res/drawable/ic_launcher_foreground.xml
+@@ -4,4 +4,6 @@
+     android:viewportWidth="108" android:viewportHeight="108">
+-    <path android:fillColor="#FF10211B" android:pathData="M28,71 L46,40 L56,56 L63,46 L80,71 Z"/>
+-    <path android:fillColor="#FFF2F0E6" android:pathData="M63,36 A5,5 0 1,1 73,36 A5,5 0 1,1 63,36 Z"/>
++    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.86" android:scaleY="0.86">
++        <path android:strokeColor="#FF10211B" android:strokeWidth="12" android:pathData="M60.7,28.9 A26,26 0 1,0 79.1,60.7"/>
++        <path android:fillColor="#FFF2F0E6" android:pathData="M84.3,36.5 L57.2,59.6 L42,61 L50.8,48.4 Z"/>
++    </group>
+ </vector>
+diff --git a/app/src/main/res/drawable/ic_launcher_monochrome.xml b/app/src/main/res/drawable/ic_launcher_monochrome.xml
+index 2aee6e8..a903c62 100644
+--- a/app/src/main/res/drawable/ic_launcher_monochrome.xml
++++ b/app/src/main/res/drawable/ic_launcher_monochrome.xml
+@@ -4,4 +4,6 @@
+     android:viewportWidth="108" android:viewportHeight="108">
+-    <path android:fillColor="#FFFFFFFF" android:pathData="M28,71 L46,40 L56,56 L63,46 L80,71 Z"/>
+-    <path android:fillColor="#FFFFFFFF" android:pathData="M63,36 A5,5 0 1,1 73,36 A5,5 0 1,1 63,36 Z"/>
++    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.86" android:scaleY="0.86">
++        <path android:strokeColor="#FFFFFFFF" android:strokeWidth="12" android:pathData="M60.7,28.9 A26,26 0 1,0 79.1,60.7"/>
++        <path android:fillColor="#FFFFFFFF" android:pathData="M84.3,36.5 L57.2,59.6 L42,61 L50.8,48.4 Z"/>
++    </group>
+ </vector>
+diff --git a/app/src/main/res/drawable/ic_stat_reau.xml b/app/src/main/res/drawable/ic_stat_reau.xml
+index 1f52bd5..aa0e54f 100644
+--- a/app/src/main/res/drawable/ic_stat_reau.xml
++++ b/app/src/main/res/drawable/ic_stat_reau.xml
+@@ -4,6 +4,6 @@
+     android:width="24dp" android:height="24dp"
+-    android:viewportWidth="60" android:viewportHeight="60">
+-    <group android:translateX="-24" android:translateY="-21">
+-        <path android:fillColor="#FFFFFFFF" android:pathData="M28,71 L46,40 L56,56 L63,46 L80,71 Z"/>
+-        <path android:fillColor="#FFFFFFFF" android:pathData="M63,36 A5,5 0 1,1 73,36 A5,5 0 1,1 63,36 Z"/>
++    android:viewportWidth="68" android:viewportHeight="68">
++    <group android:translateX="-20" android:translateY="-20">
++        <path android:strokeColor="#FFFFFFFF" android:strokeWidth="12" android:pathData="M60.7,28.9 A26,26 0 1,0 79.1,60.7"/>
++        <path android:fillColor="#FFFFFFFF" android:pathData="M84.3,36.5 L57.2,59.6 L42,61 L50.8,48.4 Z"/>
+     </group>
+diff --git a/app/src/main/res/values-es/strings_cleo.xml b/app/src/main/res/values-es/strings_cleo.xml
+new file mode 100644
+index 0000000..2bf86fc
+--- /dev/null
++++ b/app/src/main/res/values-es/strings_cleo.xml
+@@ -0,0 +1,20 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- The texts of the short screens of Cleo - Baquiano, in English and Spanish. -->
++<resources>
++    <string name="cleo_tab_home">Inicio</string>
++    <string name="cleo_tab_bike">Moto</string>
++    <string name="cleo_connect">Conectar</string>
++    <string name="cleo_how">Pon el contacto y toca Conectar</string>
++    <string name="cleo_go_with">Ir con</string>
++    <string name="cleo_fuel">Gasolina</string>
++    <string name="cleo_bike_title">Mi Guerrilla</string>
++    <string name="cleo_parked">Dónde quedó</string>
++    <string name="cleo_see_place">Ver lugar</string>
++    <string name="cleo_on_dash">Qué se ve en el tablero</string>
++    <string name="cleo_chip_map">Mapa</string>
++    <string name="cleo_chip_music">Música</string>
++    <string name="cleo_chip_calls">Llamadas</string>
++    <string name="cleo_chip_apps">Apps</string>
++    <string name="cleo_advanced">Avanzado</string>
++    <string name="cleo_advanced_sub">Llamadas, tema, lugares, idioma</string>
++</resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 6bc4a8c..3377403 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -2,5 +2,5 @@
+ <resources>
+-    <string name="app_name" translatable="false">Baquiano</string>
++    <string name="app_name" translatable="false">Cleo</string>
+     <!-- What the phone shows as the app's name (launcher, Quick Settings tile, settings): the Dev build (src/debug) says "REau Dev". The name inside the app stays app_name. -->
+-    <string name="app_label" translatable="false">Baquiano</string>
++    <string name="app_label" translatable="false">Cleo - Baquiano</string>
+     <string name="status_stopped">Stopped</string>
+diff --git a/app/src/main/res/values/strings_cleo.xml b/app/src/main/res/values/strings_cleo.xml
+new file mode 100644
+index 0000000..2d44dff
+--- /dev/null
++++ b/app/src/main/res/values/strings_cleo.xml
+@@ -0,0 +1,21 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- The texts of the short screens of Cleo - Baquiano, in English and Spanish. -->
++<resources>
++    <string name="cleo_surname" translatable="false">Baquiano</string>
++    <string name="cleo_tab_home">Home</string>
++    <string name="cleo_tab_bike">Bike</string>
++    <string name="cleo_connect">Turn on</string>
++    <string name="cleo_how">Turn the ignition on and tap Turn on</string>
++    <string name="cleo_go_with">Go with</string>
++    <string name="cleo_fuel">Fuel</string>
++    <string name="cleo_bike_title">My Guerrilla</string>
++    <string name="cleo_parked">Where it was left</string>
++    <string name="cleo_see_place">See place</string>
++    <string name="cleo_on_dash">What the dash shows</string>
++    <string name="cleo_chip_map">Map</string>
++    <string name="cleo_chip_music">Music</string>
++    <string name="cleo_chip_calls">Calls</string>
++    <string name="cleo_chip_apps">Apps</string>
++    <string name="cleo_advanced">Advanced</string>
++    <string name="cleo_advanced_sub">Calls, themes, places, language</string>
++</resources>
