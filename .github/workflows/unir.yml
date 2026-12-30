@@ -1,0 +1,44 @@
+name: Unir los cambios
+
+# Una sola vez: junta las capas en un solo cleo.patch y comprueba que el codigo quede identico.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unir:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      REAU_COMMIT: 07ddd0a6cd479ca576e060392c1b4780ee838389
+      CODIGO: c1b6f60534022c5791fc2f774f9ae0a9d43d5111
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          path: receta
+      - name: Unir y comprobar
+        run: |
+          set -euo pipefail
+          git clone -q https://github.com/Murkiriel/reau.git reau
+          cd reau
+          git checkout -q --detach "$REAU_COMMIT"
+          for p in baquiano baquiano-2 cleo cleo-2 cleo-3 cleo-4 cleo-5 cleo-6; do git apply --whitespace=nowarn "../receta/$p.patch"; done
+          git add -A
+          test "$(git write-tree)" = "$CODIGO"
+          git diff --cached --binary --full-index "$REAU_COMMIT" > ../uno.patch
+          git reset -q --hard
+          git apply --whitespace=nowarn ../uno.patch
+          git add -A
+          test "$(git write-tree)" = "$CODIGO"
+          echo "El codigo es identico."
+      - name: Guardar
+        run: |
+          set -euo pipefail
+          cd receta
+          cp ../uno.patch cleo.patch
+          git rm -q baquiano.patch baquiano-2.patch cleo-2.patch cleo-3.patch cleo-4.patch cleo-5.patch cleo-6.patch
+          git add cleo.patch
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Todos los cambios en un solo cleo.patch"
+          git push -q
